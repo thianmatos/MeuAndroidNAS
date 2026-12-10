@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.christian.servidortablet"
-    android:versionCode="31"
-    android:versionName="6.10">
+    android:versionCode="52"
+    android:versionName="6.31">
 
     <uses-sdk
         android:minSdkVersion="23"
@@ -44,5 +44,11 @@
         <service
             android:name=".ServerService"
             android:exported="false" />
+
+        <provider
+            android:name=".FileShareProvider"
+            android:authorities="com.christian.servidortablet.files"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>
