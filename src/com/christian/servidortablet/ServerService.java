@@ -1572,7 +1572,7 @@ public class ServerService extends Service {
         String name = folder == null ? rel : folder;
         return layoutStart("Pasta protegida com senha", "arquivos")
                 + "<div class=\"cartao\" style=\"max-width:440px;margin:24px auto\">"
-                + "<div style=\"font-size:44px\">🔒</div>"
+                + "<div><svg width=\"56\" height=\"56\" viewBox=\"0 0 24 24\" style=\"vertical-align:-3px\"><path fill=\"#2ECC40\" d=\"M12,2 A5,5 0 0,1 17,7 L17,10 L19,10 Q20,10 20,11 L20,20 Q20,21 19,21 L5,21 Q4,21 4,20 L4,11 Q4,10 5,10 L7,10 L7,7 A5,5 0 0,1 12,2 Z M12,5 A2.5,2.5 0 0,0 9.5,7.5 L9.5,10 L14.5,10 L14.5,7.5 A2.5,2.5 0 0,0 12,5 Z\"/></svg></div>"
                 + "<h1 style=\"font-size:26px\">Pasta protegida com senha</h1>"
                 + "<p class=\"meta\"><strong>" + escapeHtml(name) + "</strong></p>"
                 + "<p class=\"meta\">Esta pasta está bloqueada. Digite a senha criada no app para acessar.</p>"
@@ -1635,7 +1635,7 @@ public class ServerService extends Service {
                     .append(escapeHtml(volume[0].toLowerCase(Locale.US)))
                     .append("\" style=\"background:").append(folderColor(volume[0])).append("\">")
                     .append("<a class=\"nome\" href=\"/arquivos?path=").append(urlEncode(volume[0]))
-                    .append("\">💾 ").append(escapeHtml(volume[0])).append("</a>")
+                    .append("\"><svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" style=\"vertical-align:-3px\"><path fill=\"#2ECC40\" d=\"M3,5 Q3,3 5,3 L10,3 L12,5 L19,5 Q21,5 21,7 L21,17 Q21,19 19,19 L5,19 Q3,19 3,17 Z\"/></svg> ").append(escapeHtml(volume[0])).append("</a>")
                     .append("<div class=\"itens\">").append(countLabel);
             if (!storageInfo.isEmpty()) {
                 html.append("<br>").append(storageInfo);
@@ -2271,16 +2271,16 @@ public class ServerService extends Service {
     }
 
     private String iconFor(File file) {
-        if (file.isDirectory()) return "📁";
+        if (file.isDirectory()) return "<svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" style=\"vertical-align:-3px\"><path fill=\"#2ECC40\" d=\"M3,5 Q3,3 5,3 L10,3 L12,5 L19,5 Q21,5 21,7 L21,17 Q21,19 19,19 L5,19 Q3,19 3,17 Z\"/></svg>";
         String lower = file.getName().toLowerCase(Locale.US);
-        if (lower.matches(".*\\.(jpg|jpeg|png|gif|webp|bmp)$")) return "🖼️";
-        if (lower.matches(".*\\.(mp4|mkv|webm|avi|mov)$")) return "🎬";
-        if (lower.matches(".*\\.(mp3|ogg|wav|flac|m4a)$")) return "🎵";
-        if (lower.endsWith(".pdf")) return "📕";
-        if (lower.matches(".*\\.(zip|rar|7z|tar|gz)$")) return "🗜️";
-        if (lower.endsWith(".apk")) return "🤖";
-        if (lower.matches(".*\\.(doc|docx|txt|md|odt)$")) return "📄";
-        return "📦";
+        if (lower.matches(".*\\.(jpg|jpeg|png|gif|webp|bmp)$")) return "<svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" style=\"vertical-align:-3px\"><path fill=\"#2ECC40\" d=\"M4,4 L20,4 Q21,4 21,5 L21,19 Q21,20 20,20 L4,20 Q3,20 3,19 L3,5 Q3,4 4,4 Z\"/><path fill=\"#FFFFFF\" d=\"M8.5,7 A1.8,1.8 0 1,0 8.5,10.6 A1.8,1.8 0 1,0 8.5,7 Z M5,18 L10,12 L13,15 L15.5,12.5 L19,18 Z\"/></svg>";
+        if (lower.matches(".*\\.(mp4|mkv|webm|avi|mov)$")) return "<svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" style=\"vertical-align:-3px\"><path fill=\"#2ECC40\" d=\"M4,5 L16,5 Q17,5 17,6 L17,18 Q17,19 16,19 L4,19 Q3,19 3,18 L3,6 Q3,5 4,5 Z M18,10.5 L22,8 L22,16 L18,13.5 Z\"/></svg>";
+        if (lower.matches(".*\\.(mp3|ogg|wav|flac|m4a)$")) return "<svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" style=\"vertical-align:-3px\"><path fill=\"#2ECC40\" d=\"M15,3 L21,5 L21,8 L15,6 Z M15,3 L15,16.5 A3.5,3 0 1,1 11.5,13.5 A3.5,3 0 0,1 15,16.5 Z\"/></svg>";
+        if (lower.endsWith(".pdf")) return "<svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" style=\"vertical-align:-3px\"><path fill=\"#2ECC40\" d=\"M7,2 L15,2 L19,6 L19,21 Q19,22 18,22 L7,22 Q6,22 6,21 L6,3 Q6,2 7,2 Z\"/><path fill=\"#FFFFFF\" d=\"M14,3 L14,7 L18,7 Z M9,12 L16,12 L16,14 L9,14 Z M9,16 L16,16 L16,18 L9,18 Z\"/></svg>";
+        if (lower.matches(".*\\.(zip|rar|7z|tar|gz)$")) return "<svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" style=\"vertical-align:-3px\"><path fill=\"#2ECC40\" d=\"M6,2 L18,2 Q19,2 19,3 L19,21 Q19,22 18,22 L6,22 Q5,22 5,21 L5,3 Q5,2 6,2 Z\"/><path fill=\"#FFFFFF\" d=\"M11,4 L13,4 L13,6 L11,6 Z M11,7 L13,7 L13,9 L11,9 Z M11,10 L13,10 L13,12 L11,12 Z\"/></svg>";
+        if (lower.endsWith(".apk")) return "<svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" style=\"vertical-align:-3px\"><path fill=\"#2ECC40\" d=\"M7,8 L17,8 Q18,8 18,9 L18,17 Q18,18 17,18 L7,18 Q6,18 6,17 L6,9 Q6,8 7,8 Z M9,5 L6,2.5 L7.5,1.5 L10,4.5 Z M15,5 L18,2.5 L16.5,1.5 L14,4.5 Z\"/><path fill=\"#FFFFFF\" d=\"M9.5,11 A1.3,1.3 0 1,0 9.5,13.6 A1.3,1.3 0 1,0 9.5,11 Z M14.5,11 A1.3,1.3 0 1,0 14.5,13.6 A1.3,1.3 0 1,0 14.5,11 Z\"/></svg>";
+        if (lower.matches(".*\\.(doc|docx|txt|md|odt)$")) return "<svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" style=\"vertical-align:-3px\"><path fill=\"#2ECC40\" d=\"M7,2 L15,2 L19,6 L19,21 Q19,22 18,22 L7,22 Q6,22 6,21 L6,3 Q6,2 7,2 Z\"/><path fill=\"#FFFFFF\" d=\"M14,3 L14,7 L18,7 Z M9,12 L16,12 L16,14 L9,14 Z M9,16 L16,16 L16,18 L9,18 Z\"/></svg>";
+        return "<svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" style=\"vertical-align:-3px\"><path fill=\"#2ECC40\" d=\"M7,2 L15,2 L19,6 L19,21 Q19,22 18,22 L7,22 Q6,22 6,21 L6,3 Q6,2 7,2 Z\"/></svg>";
     }
 
     // ---------- WebDAV (Explorador de Arquivos do Windows) ----------
@@ -2583,11 +2583,11 @@ public class ServerService extends Service {
                 .append("<div class=\"logo\"><img src=\"/icone.png\" alt=\"\">Meu Android NAS</div>")
                 .append("<nav class=\"nav\">")
                 .append("<a href=\"/arquivos\"").append("arquivos".equals(active) ? " class=\"ativo\"" : "")
-                .append(">📁 Arquivos</a>")
+                .append("><svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" style=\"vertical-align:-3px\"><path fill=\"#2ECC40\" d=\"M3,5 Q3,3 5,3 L10,3 L12,5 L19,5 Q21,5 21,7 L21,17 Q21,19 19,19 L5,19 Q3,19 3,17 Z\"/></svg> Arquivos</a>")
                 .append("<a href=\"/mural\"").append("mural".equals(active) ? " class=\"ativo\"" : "")
-                .append(">💬 Mural</a>")
+                .append("><svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" style=\"vertical-align:-3px\"><path fill=\"#2ECC40\" d=\"M4,3 L20,3 Q21,3 21,4 L21,15 Q21,16 20,16 L10,16 L5,21 L5,16 L4,16 Q3,16 3,15 L3,4 Q3,3 4,3 Z\"/></svg> Mural</a>")
                 .append("<a href=\"/backup\"").append("backup".equals(active) ? " class=\"ativo\"" : "")
-                .append(">🛡️ Backup</a></nav>");
+                .append("><svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" style=\"vertical-align:-3px\"><path fill=\"#2ECC40\" d=\"M12,2 L20,5 L20,11 Q20,18 12,22 Q4,18 4,11 L4,5 Z\"/><path fill=\"#FFFFFF\" d=\"M10.5,15.5 L7,12 L8.4,10.6 L10.5,12.7 L15.6,7.6 L17,9 Z\"/></svg> Backup</a></nav>");
         try {
             StatFs stat = new StatFs(rootDir().getPath());
             long total = stat.getTotalBytes();
@@ -2620,7 +2620,7 @@ public class ServerService extends Service {
                     || status == android.os.BatteryManager.BATTERY_STATUS_FULL;
             String barColor = percent <= 20 && !charging ? "#D97706" : "#43C93F";
             return "<p class=\"lado-meta bateria\">"
-                    + (charging ? "🔌 " : "🔋 ")
+                    + (charging ? "<svg width=\"13\" height=\"22\" viewBox=\"0 0 24 24\" style=\"vertical-align:-5px\"><path fill=\"#2ECC40\" d=\"M10,2 L14,2 L14,4 L16,4 Q17,4 17,5 L17,20 Q17,21 16,21 L8,21 Q7,21 7,20 L7,5 Q7,4 8,4 L10,4 Z\"/></svg> " : "<svg width=\"13\" height=\"22\" viewBox=\"0 0 24 24\" style=\"vertical-align:-5px\"><path fill=\"#2ECC40\" d=\"M10,2 L14,2 L14,4 L16,4 Q17,4 17,5 L17,20 Q17,21 16,21 L8,21 Q7,21 7,20 L7,5 Q7,4 8,4 L10,4 Z\"/></svg> ")
                     + "Bateria do Dispositivo Android<br><strong>" + percent + "%</strong>"
                     + (charging ? " · carregando" : "")
                     + "<span style=\"display:block;height:8px;background:#E4E8F2;border-radius:999px;"
@@ -2638,12 +2638,12 @@ public class ServerService extends Service {
         List<String> destinations = backupDestinations(this);
         StringBuilder sb = new StringBuilder();
         sb.append(layoutStart("Backup", "backup"));
-        sb.append("<h1>🛡️ Backup automático</h1>");
+        sb.append("<h1><svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" style=\"vertical-align:-3px\"><path fill=\"#2ECC40\" d=\"M12,2 L20,5 L20,11 Q20,18 12,22 Q4,18 4,11 L4,5 Z\"/><path fill=\"#FFFFFF\" d=\"M10.5,15.5 L7,12 L8.4,10.6 L10.5,12.7 L15.6,7.6 L17,9 Z\"/></svg> Backup automático</h1>");
         sb.append("<p class=\"meta\">Copia a pasta de origem para um ou mais armazenamentos ")
                 .append("(pendrive, cartão SD, HD externo), só os arquivos novos ou alterados, ")
                 .append("sem apagar nada dos destinos.</p>");
         sb.append("<div class=\"cartao\"><p><strong>Status:</strong> ")
-                .append(enabled ? "✅ ativado" : "⏸️ desativado")
+                .append(enabled ? "<svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" style=\"vertical-align:-3px\"><path fill=\"#2ECC40\" d=\"M12,2 A10,10 0 1,0 12,22 A10,10 0 1,0 12,2 Z\"/><path fill=\"#FFFFFF\" d=\"M10.5,15.5 L7,12 L8.4,10.6 L10.5,12.7 L15.6,7.6 L17,9 Z\"/></svg> ativado" : "<svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" style=\"vertical-align:-3px\"><path fill=\"#2ECC40\" d=\"M12,2 A10,10 0 1,0 12,22 A10,10 0 1,0 12,2 Z\"/><path fill=\"#FFFFFF\" d=\"M9,8 L11,8 L11,16 L9,16 Z M13,8 L15,8 L15,16 L13,16 Z\"/></svg> desativado")
                 .append("<br><span class=\"meta\">").append(escapeHtml(backupStatus(this)))
                 .append("</span></p><div class=\"acoes\">");
         if (enabled) {
@@ -2706,7 +2706,7 @@ public class ServerService extends Service {
                 .append("<input name=\"intervalo\" type=\"number\" min=\"1\" value=\"")
                 .append(backupIntervalHours(this)).append("\">")
                 .append("<button type=\"submit\">Salvar</button></form></div>");
-        sb.append("<div class=\"cartao\"><h2 style=\"margin-top:0\">📲 Backup deste Dispositivo</h2>")
+        sb.append("<div class=\"cartao\"><h2 style=\"margin-top:0\"><svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" style=\"vertical-align:-3px\"><path fill=\"#2ECC40\" d=\"M8,2 L16,2 Q17,2 17,3 L17,21 Q17,22 16,22 L8,22 Q7,22 7,21 L7,3 Q7,2 8,2 Z\"/><path fill=\"#FFFFFF\" d=\"M10,19.5 A1.3,1.3 0 1,0 14,19.5 A1.3,1.3 0 1,0 10,19.5 Z\"/></svg> Backup deste Dispositivo</h2>")
                 .append("<p class=\"meta\">Selecione uma pasta (ou vários arquivos) deste ")
                 .append("Dispositivo conectado. Só sobe o que ainda não está no servidor; ")
                 .append("depois o backup automático copia pros armazenamentos.</p>")
@@ -2797,7 +2797,7 @@ public class ServerService extends Service {
         while (rel.startsWith("/")) rel = rel.substring(1);
         while (rel.endsWith("/") && !rel.isEmpty()) rel = rel.substring(0, rel.length() - 1);
 
-        html.append("<nav class=\"trilha\">🏠 <a href=\"/arquivos\">Dispositivo Android</a>");
+        html.append("<nav class=\"trilha\"><svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" style=\"vertical-align:-3px\"><path fill=\"#2ECC40\" d=\"M12,3 L22,12 L19,12 L19,21 L14,21 L14,15 L10,15 L10,21 L5,21 L5,12 L2,12 Z\"/></svg> <a href=\"/arquivos\">Dispositivo Android</a>");
         if (!rel.isEmpty()) {
             String[] crumbs = rel.split("/");
             StringBuilder acc = new StringBuilder();
@@ -2865,7 +2865,7 @@ public class ServerService extends Service {
                         .append(escapeHtml(folder.getName().toLowerCase(Locale.US)))
                         .append("\" style=\"background:").append(folderColor(itemRel)).append("\">")
                         .append("<a class=\"nome\" href=\"/arquivos?path=").append(urlEncode(itemRel))
-                        .append("\">📁 ").append(escapeHtml(folder.getName())).append("</a>")
+                        .append("\"><svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" style=\"vertical-align:-3px\"><path fill=\"#2ECC40\" d=\"M3,5 Q3,3 5,3 L10,3 L12,5 L19,5 Q21,5 21,7 L21,17 Q21,19 19,19 L5,19 Q3,19 3,17 Z\"/></svg> ").append(escapeHtml(folder.getName())).append("</a>")
                         .append("<div class=\"cores\" title=\"Cor da pasta\">");
                 for (String cor : PALETTE) {
                     html.append("<form method=\"post\" action=\"/cor-pasta\">")
