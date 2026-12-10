@@ -1864,6 +1864,28 @@ public class ServerService extends Service {
                     if (backupEnabled(this)) runBackupAsync(this);
                     send(out, 200, "text/plain; charset=utf-8", "OK");
                 }
+            } else if ("GET".equals(method) && "/cameras".equals(path)) {
+                if (!authed) sendRedirect(out, "/", null);
+                else send(out, 200, "text/html; charset=utf-8", camerasHtml());
+            } else if ("GET".equals(method) && "/cam-recordings".equals(path)) {
+                if (!authed) send(out, 401, "application/json", "[]");
+                else send(out, 200, "application/json; charset=utf-8", camRecordingsJson());
+            } else if ("GET".equals(method) && "/cam-file".equals(path)) {
+                if (!authed) sendRedirect(out, "/", null);
+                else serveCamFile(out, query.getOrDefault("f", ""), headers.get("range"));
+            } else if ("GET".equals(method) && "/cam-debug".equals(path)) {
+                if (!authed) send(out, 401, "text/plain", "PIN");
+                else {
+                    int ch = 0;
+                    try { ch = Integer.parseInt(query.getOrDefault("ch", "0")); } catch (Exception ignored) {}
+                    send(out, 200, "text/plain; charset=utf-8", CamLive.debug(this, ch));
+                }
+            } else if ("GET".equals(method) && "/cam-live".equals(path)) {
+                if (!authed) send(out, 401, "text/plain", "PIN");
+                else serveCamLive(out, query.getOrDefault("ch", "0"));
+            } else if ("GET".equals(method) && "/cam-snapshot".equals(path)) {
+                if (!authed) send(out, 401, "text/plain", "PIN");
+                else serveCamSnapshot(out, query.getOrDefault("ch", "0"));
             } else if ("GET".equals(method) && "/backup".equals(path)) {
                 if (!authed) sendRedirect(out, "/", null);
                 else send(out, 200, "text/html; charset=utf-8", backupHtml());
@@ -1977,6 +1999,204 @@ public class ServerService extends Service {
             dir = new File(dir, clean);
         }
         return dir;
+    }
+
+
+    private File camRoot() {
+        String base = getSharedPreferences("nas", MODE_PRIVATE).getString("cam_storage", "");
+        File root = (base == null || base.isEmpty())
+                ? Environment.getExternalStorageDirectory() : new File(base);
+        return new File(root, "MeuAndroidCam");
+    }
+
+    private String camRecordingsJson() {
+        StringBuilder json = new StringBuilder("[");
+        File[] dirs = camRoot().listFiles();
+        boolean first = true;
+        if (dirs != null) {
+            for (File dir : dirs) {
+                File[] files = dir.listFiles();
+                if (files == null) continue;
+                for (File f : files) {
+                    if (!f.getName().endsWith(".mp4")) continue;
+                    if (!first) json.append(",");
+                    first = false;
+                    json.append("{\"cam\":\"").append(dir.getName())
+                            .append("\",\"storage\":\"").append(camRoot().getAbsolutePath())
+                            .append("\",\"file\":\"").append(f.getName())
+                            .append("\",\"start\":").append(f.lastModified() - 0)
+                            .append(",\"size\":").append(f.length()).append("}");
+                }
+            }
+        }
+        return json.append("]").toString();
+    }
+
+    private void serveCamFile(OutputStream out, String rel, String range) throws Exception {
+        File target = new File(camRoot(), rel);
+        String canonRoot = camRoot().getCanonicalPath();
+        if (!target.getCanonicalPath().startsWith(canonRoot) || !target.isFile()) {
+            send(out, 404, "text/plain; charset=utf-8", "Nao encontrado");
+            return;
+        }
+        long length = target.length();
+        long start = 0, end = length - 1;
+        boolean partial = false;
+        if (range != null && range.startsWith("bytes=")) {
+            String[] parts = range.substring(6).split("-");
+            try {
+                if (!parts[0].isEmpty()) start = Long.parseLong(parts[0]);
+                if (parts.length > 1 && !parts[1].isEmpty()) end = Long.parseLong(parts[1]);
+                partial = true;
+            } catch (Exception ignored) {}
+        }
+        if (end >= length) end = length - 1;
+        StringBuilder head = new StringBuilder();
+        head.append(partial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n");
+        head.append("Content-Type: video/mp4\r\n");
+        head.append("Accept-Ranges: bytes\r\n");
+        head.append("Content-Length: ").append(end - start + 1).append("\r\n");
+        if (partial) head.append("Content-Range: bytes ").append(start)
+                .append("-").append(end).append("/").append(length).append("\r\n");
+        head.append("Connection: close\r\n\r\n");
+        out.write(head.toString().getBytes(StandardCharsets.UTF_8));
+        java.io.FileInputStream fis = new java.io.FileInputStream(target);
+        fis.skip(start);
+        byte[] buf = new byte[65536];
+        long remaining = end - start + 1;
+        while (remaining > 0) {
+            int n = fis.read(buf, 0, (int) Math.min(buf.length, remaining));
+            if (n < 0) break;
+            out.write(buf, 0, n);
+            remaining -= n;
+        }
+        fis.close();
+    }
+
+    private void serveCamSnapshot(OutputStream out, String chText) throws Exception {
+        int ch = 0;
+        try { ch = Integer.parseInt(chText); } catch (Exception ignored) {}
+        byte[] jpeg = null;
+        for (int i = 0; i < 30 && jpeg == null; i++) {
+            jpeg = CamLive.latestJpeg(this, ch);
+            if (jpeg == null) Thread.sleep(200);
+        }
+        if (jpeg == null) {
+            send(out, 502, "text/plain; charset=utf-8", "Sem imagem ainda");
+            return;
+        }
+        String head = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\n"
+                + "Cache-Control: no-store\r\nContent-Length: " + jpeg.length
+                + "\r\nConnection: close\r\n\r\n";
+        out.write(head.getBytes(StandardCharsets.UTF_8));
+        out.write(jpeg);
+    }
+
+    private void serveCamLive(OutputStream out, String chText) throws Exception {
+        int ch = 0;
+        try { ch = Integer.parseInt(chText); } catch (Exception ignored) {}
+        String head = "HTTP/1.1 200 OK\r\n"
+                + "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n"
+                + "Cache-Control: no-store\r\nConnection: close\r\n\r\n";
+        out.write(head.getBytes(StandardCharsets.UTF_8));
+        out.flush();
+        byte[] last = null;
+        long end = System.currentTimeMillis() + 10 * 60 * 1000;
+        while (System.currentTimeMillis() < end) {
+            byte[] jpeg = CamLive.latestJpeg(this, ch);
+            if (jpeg != null && jpeg != last) {
+                last = jpeg;
+                out.write(("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                        + jpeg.length + "\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+                out.write(jpeg);
+                out.write("\r\n".getBytes(StandardCharsets.UTF_8));
+                out.flush();
+            }
+            Thread.sleep(100);
+        }
+    }
+
+    private String camerasHtml() {
+        return "<!doctype html><html lang='pt-BR'><head><meta charset='utf-8'>"
+            + "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            + "<title>Meu Android Cam - Gravacoes</title><style>"
+            + "body{font-family:sans-serif;background:#0b100c;color:#eef7ee;margin:0;padding:16px}"
+            + "h1{font-size:24px}.card{background:#16201a;border-radius:16px;padding:16px;margin:14px 0}"
+            + "button{background:#2ecc40;color:#fff;border:0;border-radius:12px;padding:10px 14px;margin:4px;font-size:15px}"
+            + "button.alt{background:#243128}select,input{background:#243128;color:#fff;border:0;border-radius:10px;padding:10px;margin:4px}"
+            + "video{width:100%;border-radius:12px;background:#000}"
+            + "@media(min-width:900px){body{max-width:1100px;margin:0 auto;padding:24px}"
+            + ".card{padding:24px}video{max-height:70vh}}"
+            + "@media(max-width:600px){body{padding:10px}h1{font-size:20px}"
+            + "button{padding:12px 10px}select,input{width:100%;box-sizing:border-box}}"
+            + "#timeline{position:relative;height:54px;background:#243128;border-radius:10px;margin:12px 0;cursor:pointer}"
+            + ".seg{position:absolute;top:8px;height:26px;background:#2ecc40;border-radius:5px}"
+            + ".tick{position:absolute;top:38px;font-size:10px;color:#9db8a4;transform:translateX(-50%)}"
+            + "#needle{position:absolute;top:0;width:3px;height:100%;background:#ff4040;display:none}"
+            + ".rec{display:block;width:100%;text-align:left;background:#243128}"
+            + "</style></head><body>"
+            + "<h1>Meu Android Cam</h1>"
+            + "<div class='card'><h2>Gravacoes</h2>"
+            + "<label>Camera <select id='camSel'></select></label>"
+            + "<label>Dia <input type='date' id='daySel'></label>"
+            + "<div id='timeline'><div id='needle'></div></div>"
+            + "<p id='storageInfo'></p>"
+            + "<p id='needleInfo'>Toque na linha do tempo para escolher o horario. Os minutos fechados aparecem sozinhos enquanto grava.</p>"
+            + "<video id='player' controls playsinline></video>"
+            + "<div id='recList'></div></div>"
+            + "<script>"
+            + "let recs=[];const $=id=>document.getElementById(id);"
+            + "function fmt(r){return r.file.replace('.mp4','').replace('_',' ');}"
+            + "let current=null;"
+            + "function play(r){current=r;$('player').src='/cam-file?f='+encodeURIComponent(r.cam+'/'+r.file);"
+            + "$('player').play();$('needleInfo').textContent='Reproduzindo: '+r.cam+' '+fmt(r);}"
+            + "function render(){const cam=$('camSel').value,day=$('daySel').value;"
+            + "const dayRecs=recs.filter(r=>r.cam===cam&&r.file.startsWith(day));"
+            + "const tl=$('timeline');tl.querySelectorAll('.seg,.tick').forEach(e=>e.remove());"
+            + "for(let h=0;h<=24;h+=3){const t=document.createElement('div');t.className='tick';"
+            + "t.style.left=(h/24*100)+'%';t.textContent=(h<10?'0':'')+h+'h';tl.appendChild(t);}"
+            + "dayRecs.forEach(r=>{const p=r.file.split('_')[1].split('-');"
+            + "const mins=+p[0]*60+ +p[1];const d=document.createElement('div');d.className='seg';"
+            + "d.style.left=(mins/1440*100)+'%';d.style.width='0.6%';d.title=fmt(r);"
+            + "d.onclick=e=>{e.stopPropagation();play(r);};tl.appendChild(d);});"
+            + "const list=$('recList');list.innerHTML=dayRecs.length?'':'<p>Nenhuma gravacao neste dia.</p>';"
+            + "dayRecs.slice().reverse().forEach(r=>{const b=document.createElement('button');"
+            + "b.className='rec';b.textContent=fmt(r);b.onclick=()=>play(r);list.appendChild(b);});}"
+            + "$('timeline').onclick=e=>{const rect=e.currentTarget.getBoundingClientRect();"
+            + "const ratio=(e.clientX-rect.left)/rect.width;const mins=ratio*1440;"
+            + "const nd=$('needle');nd.style.display='block';nd.style.left=(ratio*100)+'%';"
+            + "const hh=String(Math.floor(mins/60)).padStart(2,'0'),mm=String(Math.floor(mins%60)).padStart(2,'0');"
+            + "$('needleInfo').textContent='Agulha: '+hh+':'+mm;"
+            + "const cam=$('camSel').value,day=$('daySel').value;let best=null,bd=1e9;"
+            + "recs.filter(r=>r.cam===cam&&r.file.startsWith(day)).forEach(r=>{"
+            + "const p=r.file.split('_')[1].split('-');const m=+p[0]*60+ +p[1];"
+            + "if(Math.abs(m-mins)<bd){bd=Math.abs(m-mins);best=r;}});"
+            + "if(best&&bd<=10)play(best);};"
+            + "function ready(data){const byCam={};data.forEach(r=>{"
+            + "(byCam[r.cam]=byCam[r.cam]||[]).push(r);});let out=[];"
+            + "Object.values(byCam).forEach(list=>{list.sort((a,b)=>a.file<b.file?-1:1);"
+            + "out=out.concat(list.slice(0,Math.max(0,list.length-3)));});return out;}"
+            + "fetch('/cam-recordings').then(r=>r.json()).then(data=>{recs=ready(data);"
+            + "if(recs.length)$('storageInfo').textContent='Armazenamento: '+recs[0].storage;"
+            + "const cams=[...new Set(recs.map(r=>r.cam))];"
+            + "$('camSel').innerHTML=cams.map(c=>'<option>'+c+'</option>').join('')||'<option>Sem cameras</option>';"
+            + "const today=new Date().toISOString().slice(0,10);$('daySel').value=today;"
+            + "if(recs.length&&!recs.some(r=>r.file.startsWith(today)))"
+            + "$('daySel').value=recs[recs.length-1].file.slice(0,10);"
+            + "render();});"
+            + "$('player').onended=()=>{if(!current)return;"
+            + "const sorted=recs.filter(r=>r.cam===current.cam)"
+            + ".sort((a,b)=>a.file<b.file?-1:1);"
+            + "const idx=sorted.findIndex(r=>r.file===current.file);"
+            + "if(idx>=0&&idx+1<sorted.length)play(sorted[idx+1]);"
+            + "else setTimeout(()=>{fetch('/cam-recordings').then(r=>r.json())"
+            + ".then(d=>{recs=ready(d);const s2=recs.filter(r=>r.cam===current.cam)"
+            + ".sort((a,b)=>a.file<b.file?-1:1);"
+            + "const i2=s2.findIndex(r=>r.file===current.file);"
+            + "if(i2>=0&&i2+1<s2.length)play(s2[i2+1]);});},5000);};"
+            + "$('camSel').onchange=render;$('daySel').onchange=render;"
+            + "setInterval(()=>{fetch('/cam-recordings').then(r=>r.json()).then(d=>{recs=ready(d);render();});},30000);"
+            + "</script></body></html>";
     }
 
     private void handleBackupReceive(BufferedInputStream in, OutputStream out,
@@ -2587,7 +2807,9 @@ public class ServerService extends Service {
                 .append("<a href=\"/mural\"").append("mural".equals(active) ? " class=\"ativo\"" : "")
                 .append("><svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" style=\"vertical-align:-3px\"><path fill=\"#2ECC40\" d=\"M4,3 L20,3 Q21,3 21,4 L21,15 Q21,16 20,16 L10,16 L5,21 L5,16 L4,16 Q3,16 3,15 L3,4 Q3,3 4,3 Z\"/></svg> Mural</a>")
                 .append("<a href=\"/backup\"").append("backup".equals(active) ? " class=\"ativo\"" : "")
-                .append("><svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" style=\"vertical-align:-3px\"><path fill=\"#2ECC40\" d=\"M12,2 L20,5 L20,11 Q20,18 12,22 Q4,18 4,11 L4,5 Z\"/><path fill=\"#FFFFFF\" d=\"M10.5,15.5 L7,12 L8.4,10.6 L10.5,12.7 L15.6,7.6 L17,9 Z\"/></svg> Backup</a></nav>");
+                .append("><svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" style=\"vertical-align:-3px\"><path fill=\"#2ECC40\" d=\"M12,2 L20,5 L20,11 Q20,18 12,22 Q4,18 4,11 L4,5 Z\"/><path fill=\"#FFFFFF\" d=\"M10.5,15.5 L7,12 L8.4,10.6 L10.5,12.7 L15.6,7.6 L17,9 Z\"/></svg> Backup</a>")
+                .append("<a href=\"/cameras\">")
+                .append("><svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" style=\"vertical-align:-3px\"><path fill=\"#2ECC40\" d=\"M4,7 L14,7 L14,10 L20,7 L20,17 L14,14 L14,17 L4,17 Z\"/></svg> Camera Viewer</a></nav>");
         try {
             StatFs stat = new StatFs(rootDir().getPath());
             long total = stat.getTotalBytes();
