@@ -68,6 +68,14 @@ public class MainActivity extends Activity {
     private TextView backupStatusView;
     private Button backupToggleButton;
     private int lastVolumeCount = -1;
+    private EditText clientServerField;
+    private EditText clientPasswordField;
+    private EditText clientNameField;
+    private TextView clientSourceView;
+    private TextView clientStatusView;
+    private Button clientToggleButton;
+    private String clientSourcePath = "";
+    private int clientInterval = 24;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable refresher = new Runnable() {
@@ -90,7 +98,7 @@ public class MainActivity extends Activity {
         int pad = dp(20);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(pad, pad, pad, pad);
+        root.setPadding(pad, pad, pad, dp(110));
         root.setBackgroundColor(Color.rgb(238, 240, 250));
 
         // Cabeçalho
@@ -342,8 +350,158 @@ public class MainActivity extends Activity {
         splashBy.setGravity(Gravity.CENTER);
         splash.addView(splashBy);
 
+
+        // ----- Aba Backup (este Dispositivo -> outro NAS servidor) -----
+        LinearLayout backupRoot = new LinearLayout(this);
+        backupRoot.setOrientation(LinearLayout.VERTICAL);
+        backupRoot.setPadding(pad, pad, pad, dp(110));
+        backupRoot.setBackgroundColor(Color.rgb(238, 240, 250));
+        backupRoot.addView(text("📲 Fazer backup", 27, DARK, true));
+        TextView backupIntro = text("Conecte este Dispositivo a outro Dispositivo Android "
+                + "com o Meu Android NAS rodando como servidor e faça backup automático "
+                + "pra ele, sem precisar do navegador.", 15, MUTED, false);
+        backupIntro.setPadding(0, dp(8), 0, dp(4));
+        backupRoot.addView(backupIntro);
+
+        LinearLayout clientCard = card();
+        clientCard.addView(text("Servidor de destino", 20, DARK, true));
+        TextView serverLabel = text("Endereço do servidor (ex.: 192.168.0.10:8080)", 15, MUTED, false);
+        serverLabel.setPadding(0, dp(10), 0, dp(4));
+        clientCard.addView(serverLabel);
+        clientServerField = new EditText(this);
+        clientServerField.setSingleLine(true);
+        clientServerField.setText(ServerService.clientServer(this));
+        clientCard.addView(clientServerField);
+        TextView passwordLabel = text("Senha de acesso do servidor", 15, MUTED, false);
+        passwordLabel.setPadding(0, dp(6), 0, dp(4));
+        clientCard.addView(passwordLabel);
+        clientPasswordField = new EditText(this);
+        clientPasswordField.setSingleLine(true);
+        clientPasswordField.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        clientPasswordField.setText(ServerService.clientPassword(this));
+        clientCard.addView(clientPasswordField);
+        TextView nameLabel = text("Nome deste Dispositivo", 15, MUTED, false);
+        nameLabel.setPadding(0, dp(6), 0, dp(4));
+        clientCard.addView(nameLabel);
+        clientNameField = new EditText(this);
+        clientNameField.setSingleLine(true);
+        clientNameField.setText(ServerService.clientDeviceName(this));
+        clientCard.addView(clientNameField);
+        backupRoot.addView(clientCard);
+
+        LinearLayout clientSourceCard = card();
+        clientSourceCard.addView(text("O que enviar", 20, DARK, true));
+        clientSourcePath = ServerService.clientSource(this);
+        clientInterval = ServerService.clientIntervalHours(this);
+        clientSourceView = text("", 15, MUTED, false);
+        clientSourceView.setPadding(0, dp(8), 0, dp(4));
+        clientSourceCard.addView(clientSourceView);
+        Button chooseSource = button("Escolher pasta de origem", false);
+        chooseSource.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showClientSource();
+            }
+        });
+        clientSourceCard.addView(chooseSource);
+        Button chooseInterval = button("Intervalo do backup automático", false);
+        chooseInterval.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showClientInterval();
+            }
+        });
+        clientSourceCard.addView(chooseInterval);
+        backupRoot.addView(clientSourceCard);
+
+        LinearLayout clientActionCard = card();
+        clientStatusView = text("", 15, MUTED, false);
+        clientActionCard.addView(clientStatusView);
+        clientToggleButton = button("Ativar backup automático", true);
+        clientToggleButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                saveClientFields();
+                boolean enable = !ServerService.clientBackupEnabled(MainActivity.this);
+                ServerService.setClientBackupEnabled(MainActivity.this, enable);
+                if (enable) {
+                    startBackupOnlyService();
+                    ServerService.runClientBackupAsync(MainActivity.this);
+                }
+                refreshClientUi();
+            }
+        });
+        clientActionCard.addView(clientToggleButton);
+        Button clientNow = button("Fazer backup agora", false);
+        clientNow.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                saveClientFields();
+                ServerService.runClientBackupAsync(MainActivity.this);
+                refreshClientUi();
+            }
+        });
+        clientActionCard.addView(clientNow);
+        backupRoot.addView(clientActionCard);
+
+        final ScrollView backupScroll = new ScrollView(this);
+        backupScroll.addView(backupRoot);
+        backupScroll.setVisibility(View.GONE);
+
+        // Barra de abas
+        LinearLayout tabBar = new LinearLayout(this);
+        tabBar.setOrientation(LinearLayout.HORIZONTAL);
+        tabBar.setPadding(dp(14), dp(10), dp(14), dp(14));
+        GradientDrawable tabBg = new GradientDrawable();
+        tabBg.setColor(Color.WHITE);
+        tabBg.setCornerRadius(dp(24));
+        tabBar.setBackground(tabBg);
+        final Button serverTab = button("🖥️ Servidor", true);
+        final Button backupTab = button("📲 Backup", false);
+        LinearLayout.LayoutParams tabParams = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        tabParams.topMargin = 0;
+        serverTab.setLayoutParams(tabParams);
+        LinearLayout.LayoutParams tabParams2 = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        tabParams2.topMargin = 0;
+        tabParams2.leftMargin = dp(10);
+        backupTab.setLayoutParams(tabParams2);
+        tabBar.addView(serverTab);
+        tabBar.addView(backupTab);
+        final FrameLayout.LayoutParams tabBarParams = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        tabBarParams.gravity = Gravity.BOTTOM;
+        tabBarParams.leftMargin = dp(16);
+        tabBarParams.rightMargin = dp(16);
+        tabBarParams.bottomMargin = dp(16);
+        serverTab.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                backupScroll.setVisibility(View.GONE);
+                serverTab.setBackgroundColor(GREEN);
+                serverTab.setTextColor(Color.WHITE);
+                backupTab.setBackgroundColor(Color.rgb(242, 245, 248));
+                backupTab.setTextColor(DARK);
+            }
+        });
+        backupTab.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                backupScroll.setVisibility(View.VISIBLE);
+                backupTab.setBackgroundColor(GREEN);
+                backupTab.setTextColor(Color.WHITE);
+                serverTab.setBackgroundColor(Color.rgb(242, 245, 248));
+                serverTab.setTextColor(DARK);
+                refreshClientUi();
+            }
+        });
+
         final FrameLayout frame = new FrameLayout(this);
         frame.addView(scroll);
+        frame.addView(backupScroll);
+        frame.addView(tabBar, tabBarParams);
         frame.addView(splash, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         setContentView(frame);
@@ -747,6 +905,101 @@ public class MainActivity extends Activity {
                 .show();
     }
 
+
+    private void saveClientFields() {
+        ServerService.saveClientConfig(this,
+                clientServerField.getText().toString(),
+                clientPasswordField.getText().toString(),
+                clientNameField.getText().toString(),
+                clientSourcePath, clientInterval);
+    }
+
+    private void startBackupOnlyService() {
+        Intent intent = new Intent(this, ServerService.class);
+        intent.putExtra("backup_only", true);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(intent);
+        } else {
+            startService(intent);
+        }
+    }
+
+    private void refreshClientUi() {
+        if (clientStatusView == null) return;
+        boolean enabled = ServerService.clientBackupEnabled(this);
+        clientStatusView.setText(ServerService.translate(this,
+                (enabled ? "✅ Backup automático ativado" : "⏸️ Backup automático desativado")
+                        + "\n" + ServerService.clientBackupStatus(this)));
+        if (clientToggleButton != null) {
+            clientToggleButton.setText(ServerService.translate(this,
+                    enabled ? "Desativar backup automático" : "Ativar backup automático"));
+        }
+        if (clientSourceView != null) {
+            clientSourceView.setText(ServerService.translate(this,
+                    "Pasta de origem: " + new File(clientSourcePath).getName()
+                            + "\nRepetir a cada " + clientInterval + "h"));
+        }
+    }
+
+    private void showClientSource() {
+        File internal = Environment.getExternalStorageDirectory();
+        final java.util.List<String> labels = new java.util.ArrayList<>();
+        final java.util.List<String> paths = new java.util.ArrayList<>();
+        labels.add("Armazenamento deste Dispositivo (tudo)");
+        paths.add(internal.getAbsolutePath());
+        File[] children = internal.listFiles();
+        if (children != null) {
+            Arrays.sort(children, new Comparator<File>() {
+                @Override
+                public int compare(File a, File b) {
+                    return a.getName().compareToIgnoreCase(b.getName());
+                }
+            });
+            for (File child : children) {
+                if (child.isDirectory() && !child.getName().startsWith(".")) {
+                    labels.add(child.getName());
+                    paths.add(child.getAbsolutePath());
+                }
+            }
+        }
+        int checked = Math.max(0, paths.indexOf(clientSourcePath));
+        new AlertDialog.Builder(this)
+                .setTitle(ServerService.translate(this, "Pasta de origem"))
+                .setSingleChoiceItems(labels.toArray(new String[0]), checked,
+                        new DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(DialogInterface dialog, int which) {
+                                clientSourcePath = paths.get(which);
+                                dialog.dismiss();
+                                refreshClientUi();
+                            }
+                        })
+                .setNegativeButton(ServerService.translate(this, "Cancelar"), null)
+                .show();
+    }
+
+    private void showClientInterval() {
+        final int[] hours = {1, 6, 12, 24, 72};
+        String[] labels = new String[hours.length];
+        int checked = 3;
+        for (int i = 0; i < hours.length; i++) {
+            labels[i] = ServerService.translate(this, "A cada ") + hours[i] + "h";
+            if (hours[i] == clientInterval) checked = i;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(ServerService.translate(this, "Intervalo do backup automático"))
+                .setSingleChoiceItems(labels, checked, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        clientInterval = hours[which];
+                        dialog.dismiss();
+                        refreshClientUi();
+                    }
+                })
+                .setNegativeButton(ServerService.translate(this, "Cancelar"), null)
+                .show();
+    }
+
     private void showLanguageDialog() {
         final String[] labels = {"🇧🇷 Português", "🇺🇸 English", "🇪🇸 Español"};
         final String[] codes = {"pt", "en", "es"};
@@ -944,6 +1197,7 @@ public class MainActivity extends Activity {
 
     private void refreshUi() {
         refreshBackupUi();
+        refreshClientUi();
         int volumeCount = ServerService.storageVolumes(this).size();
         if (lastVolumeCount >= 0 && volumeCount != lastVolumeCount) {
             buildStorageOptions();
