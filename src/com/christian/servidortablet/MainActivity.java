@@ -81,6 +81,7 @@ public class MainActivity extends Activity {
     private TextView mineAddressView;
     private TextView mineLogView;
     private Button mineToggleButton;
+    private TextView minePlayersView;
 
     private TextView statusView;
     private TextView addressView;
@@ -678,6 +679,10 @@ public class MainActivity extends Activity {
                 }
             });
             mineCard.addView(mineToggleButton);
+            mineCard.addView(text("Aparelhos conectados", 17, DARK, true));
+            minePlayersView = text("Nenhum aparelho conectado", 15, MUTED, false);
+            minePlayersView.setPadding(0, dp(6), 0, dp(4));
+            mineCard.addView(minePlayersView);
             Button importWorld = button("Importar mundo (.mcworld)", false);
             importWorld.setOnClickListener(new View.OnClickListener() {
                 @Override
@@ -1313,6 +1318,13 @@ public class MainActivity extends Activity {
                 : running ? "Ligado - porta 19132" : "Desligado");
         mineToggleButton.setText(running || MineServer.starting
                 ? "Desligar servidor Mine" : "Ligar servidor Mine");
+        styleButton(mineToggleButton, running && !MineServer.starting);
+        if (minePlayersView != null) {
+            String players = MineServer.connectedPlayers();
+            if (!players.contentEquals(minePlayersView.getText())) {
+                minePlayersView.setText(players);
+            }
+        }
         String log = MineServer.log();
         if (!log.contentEquals(mineLogView.getText())) mineLogView.setText(log);
     }
