@@ -592,7 +592,7 @@ public class MainActivity extends Activity {
                     }
                 }).start();
             }
-        }, 2300);
+        }, 2800);
 
         buildStorageOptions();
         buildProtectedList();
@@ -602,7 +602,7 @@ public class MainActivity extends Activity {
             public void run() {
                 checkForUpdates(false);
             }
-        }, 2800);
+        }, 3300);
     }
 
     @Override
