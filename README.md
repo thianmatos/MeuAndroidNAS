@@ -10,7 +10,7 @@ Transforme um Dispositivo Android em um NAS na sua rede Wi-Fi.
 -  Prévia de fotos e vídeos, com visualizador que se ajusta à tela e zoom
 -  Pastas com cores personalizáveis e contagem de itens
 -  Pastas com senha, desbloqueáveis pelo site
-- 🪟 Acesso pelo Explorador de Arquivos do Windows (WebDAV)
+-  Acesso pelo Explorador de Arquivos do Windows (WebDAV)
 -  Acesso pelo gerenciador de arquivos do celular (FTP/WebDAV)
 -  Escolha do armazenamento: interno, cartão SD, pendrive/HD externo ou todos de uma vez
 -  Relógio, indicador de bateria e gráfico de armazenamento no app e no site
