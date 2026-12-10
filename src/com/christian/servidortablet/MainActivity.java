@@ -36,7 +36,11 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.text.SimpleDateFormat;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -325,6 +329,12 @@ public class MainActivity extends Activity {
         buildStorageOptions();
         buildProtectedList();
         refreshUi();
+        handler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                checkForUpdates(false);
+            }
+        }, 2800);
     }
 
     @Override
@@ -394,7 +404,8 @@ public class MainActivity extends Activity {
     private void showSettings() {
         final String[] options = {
                 ServerService.translate(this, "Idioma") + "  🇧🇷 🇺🇸 🇪🇸",
-                ServerService.translate(this, "Criar senha de acesso")
+                ServerService.translate(this, "Criar senha de acesso"),
+                ServerService.translate(this, "Verificar atualizações")
         };
         new AlertDialog.Builder(this)
                 .setTitle(ServerService.translate(this, "Configurações"))
@@ -403,6 +414,8 @@ public class MainActivity extends Activity {
                     public void onClick(DialogInterface dialog, int which) {
                         if (which == 0) {
                             showLanguageDialog();
+                        } else if (which == 2) {
+                            checkForUpdates(true);
                         } else {
                             askPassword(
                                     ServerService.translate(MainActivity.this, "Criar senha de acesso"),
@@ -430,6 +443,136 @@ public class MainActivity extends Activity {
                     }
                 })
                 .show();
+    }
+
+
+    // ---------- Atualizações pelo GitHub ----------
+    private void checkForUpdates(final boolean manual) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String latest = null;
+                String downloadUrl = null;
+                try {
+                    // Sem API (sem limite de consultas): o GitHub redireciona
+                    // /releases/latest para /releases/tag/vX.Y
+                    HttpURLConnection conn = (HttpURLConnection) new URL(
+                            "https://github.com/thianmatos/MeuAndroidNAS/releases/latest")
+                            .openConnection();
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setConnectTimeout(8000);
+                    conn.setReadTimeout(8000);
+                    conn.setRequestProperty("User-Agent", "MeuAndroidNAS");
+                    String location = conn.getHeaderField("Location");
+                    conn.disconnect();
+                    if (location != null && location.contains("/tag/")) {
+                        latest = location.substring(location.lastIndexOf("/tag/") + 5);
+                        String clean = latest.replace("v", "").trim();
+                        String asset = "https://github.com/thianmatos/MeuAndroidNAS/releases/download/v"
+                                + clean + "/Meu.Android.NAS.v" + clean + ".apk";
+                        try {
+                            HttpURLConnection head = (HttpURLConnection) new URL(asset).openConnection();
+                            head.setRequestMethod("HEAD");
+                            head.setConnectTimeout(8000);
+                            head.setReadTimeout(8000);
+                            head.setRequestProperty("User-Agent", "MeuAndroidNAS");
+                            if (head.getResponseCode() == 200) downloadUrl = asset;
+                            head.disconnect();
+                        } catch (Exception ignored) {
+                        }
+                        if (downloadUrl == null) downloadUrl = location;
+                    }
+                } catch (Exception ignored) {
+                }
+                final String latestVersion = latest;
+                final String url = downloadUrl;
+                handler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isFinishing()) return;
+                        String current = currentVersion();
+                        if (latestVersion == null) {
+                            if (manual) {
+                                Toast.makeText(MainActivity.this,
+                                        ServerService.translate(MainActivity.this,
+                                                "Não consegui verificar atualizações agora"),
+                                        Toast.LENGTH_LONG).show();
+                            }
+                            return;
+                        }
+                        String clean = latestVersion.replace("v", "").trim();
+                        if (compareVersions(clean, current) > 0) {
+                            final String target = url != null ? url
+                                    : "https://github.com/thianmatos/MeuAndroidNAS/releases";
+                            new AlertDialog.Builder(MainActivity.this)
+                                    .setTitle(ServerService.translate(MainActivity.this,
+                                            "Atualização disponível"))
+                                    .setMessage(ServerService.translate(MainActivity.this,
+                                            "Nova versão do Meu Android NAS: v") + clean
+                                            + ServerService.translate(MainActivity.this,
+                                                    "\nVocê está na v") + current
+                                            + ServerService.translate(MainActivity.this,
+                                                    "\nBaixe e instale por cima; seus dados e configurações ficam."))
+                                    .setPositiveButton(ServerService.translate(MainActivity.this, "Baixar"),
+                                            new DialogInterface.OnClickListener() {
+                                                @Override
+                                                public void onClick(DialogInterface d, int w) {
+                                                    try {
+                                                        startActivity(new Intent(Intent.ACTION_VIEW,
+                                                                Uri.parse(target)));
+                                                    } catch (Exception ignored) {
+                                                    }
+                                                }
+                                            })
+                                    .setNegativeButton(ServerService.translate(MainActivity.this, "Depois"), null)
+                                    .show();
+                        } else if (manual) {
+                            Toast.makeText(MainActivity.this,
+                                    ServerService.translate(MainActivity.this,
+                                            "Você já está na versão mais recente") + " (v" + current + ")",
+                                    Toast.LENGTH_LONG).show();
+                        }
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private String currentVersion() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception e) {
+            return "0";
+        }
+    }
+
+    private static String jsonValue(String json, String key) {
+        String marker = "\"" + key + "\":\"";
+        int start = json.indexOf(marker);
+        if (start < 0) return null;
+        start += marker.length();
+        int end = json.indexOf('"', start);
+        return end > start ? json.substring(start, end) : null;
+    }
+
+    private static int compareVersions(String a, String b) {
+        String[] pa = a.split("\\.");
+        String[] pb = b.split("\\.");
+        int len = Math.max(pa.length, pb.length);
+        for (int i = 0; i < len; i++) {
+            int va = i < pa.length ? parseIntSafe(pa[i]) : 0;
+            int vb = i < pb.length ? parseIntSafe(pb[i]) : 0;
+            if (va != vb) return va - vb;
+        }
+        return 0;
+    }
+
+    private static int parseIntSafe(String value) {
+        try {
+            return Integer.parseInt(value.replaceAll("[^0-9]", ""));
+        } catch (Exception e) {
+            return 0;
+        }
     }
 
     private void showLanguageDialog() {
