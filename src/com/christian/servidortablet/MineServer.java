@@ -38,6 +38,48 @@ public class MineServer {
         return process != null;
     }
 
+    private static final java.util.LinkedHashMap<String, String> PLAYERS =
+            new java.util.LinkedHashMap<String, String>();
+
+    public static String connectedPlayers() {
+        synchronized (PLAYERS) {
+            if (PLAYERS.isEmpty()) return "Nenhum aparelho conectado";
+            StringBuilder sb = new StringBuilder();
+            for (java.util.Map.Entry<String, String> e : PLAYERS.entrySet()) {
+                if (sb.length() > 0) sb.append("\n");
+                sb.append(e.getKey());
+                if (!e.getValue().isEmpty()) sb.append("  (").append(e.getValue()).append(")");
+            }
+            return sb.toString();
+        }
+    }
+
+    private static void trackPlayer(String line) {
+        try {
+            java.util.regex.Matcher m;
+            m = java.util.regex.Pattern.compile("Player: ([A-Za-z0-9_ ]+)").matcher(line);
+            if (m.find()) {
+                synchronized (PLAYERS) { PLAYERS.put(m.group(1).trim(), ""); }
+                return;
+            }
+            m = java.util.regex.Pattern.compile("([A-Za-z0-9_]+)/([0-9.]+):[0-9]+ logged in").matcher(line);
+            if (m.find()) {
+                synchronized (PLAYERS) { PLAYERS.put(m.group(1), m.group(2)); }
+                return;
+            }
+            m = java.util.regex.Pattern.compile("([A-Za-z0-9_]+) left the game").matcher(line);
+            if (m.find()) {
+                synchronized (PLAYERS) { PLAYERS.remove(m.group(1)); }
+            }
+            if (line.contains("Servidor desligado") || line.contains("Done (")) {
+                if (line.contains("Servidor desligado")) {
+                    synchronized (PLAYERS) { PLAYERS.clear(); }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     public static String log() {
         synchronized (LOG) {
             return LOG.toString();
@@ -96,7 +138,10 @@ public class MineServer {
                     prepareAuthKeys(base, php, phar);
                     logLine("Ligando o servidor Bedrock na porta 19132...");
                     ProcessBuilder pb = new ProcessBuilder(
-                            php.getAbsolutePath(), phar.getAbsolutePath(), "--no-wizard");
+                            php.getAbsolutePath(),
+                            "-d", "zend.assertions=-1",
+                            "-d", "assert.exception=0",
+                            phar.getAbsolutePath(), "--no-wizard");
                     pb.directory(base);
                     pb.redirectErrorStream(true);
                     process = pb.start();
@@ -105,6 +150,7 @@ public class MineServer {
                     String line;
                     while ((line = reader.readLine()) != null) {
                         logLine(line);
+                        trackPlayer(line);
                         if (line.contains("Done (")) starting = false;
                     }
                     logLine("Servidor desligado.");
