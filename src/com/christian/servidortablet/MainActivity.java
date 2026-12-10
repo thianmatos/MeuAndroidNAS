@@ -58,6 +58,7 @@ public class MainActivity extends Activity {
     private static boolean darkMode = false;
     private boolean mineMode = false;
     private TextView mineStatusView;
+    private TextView mineAddressView;
     private TextView mineLogView;
     private Button mineToggleButton;
 
@@ -611,6 +612,9 @@ public class MainActivity extends Activity {
             mineStatusView = text("Desligado", 16, MUTED, false);
             mineStatusView.setPadding(0, dp(8), 0, dp(4));
             mineCard.addView(mineStatusView);
+            mineAddressView = text("", 17, DARK, true);
+            mineAddressView.setPadding(0, dp(4), 0, dp(4));
+            mineCard.addView(mineAddressView);
             mineCard.addView(text("Para entrar: no Minecraft, aba Servidores > Adicionar servidor, "
                     + "com o endereco deste Dispositivo Android e a porta 19132. "
                     + "Todo mundo precisa estar no mesmo Wi-Fi.", 15, MUTED, false));
@@ -770,6 +774,11 @@ public class MainActivity extends Activity {
     private void refreshMineUi() {
         if (mineStatusView == null) return;
         boolean running = MineServer.isRunning();
+        String mineIp = ServerService.localAddress();
+        if (mineAddressView != null) {
+            mineAddressView.setText(mineIp.isEmpty() ? "Endereco: (Wi-Fi nao detectado)"
+                    : "Endereco: " + mineIp + "   Porta: 19132");
+        }
         mineStatusView.setText(MineServer.starting ? "Ligando..."
                 : running ? "Ligado - porta 19132" : "Desligado");
         mineToggleButton.setText(running || MineServer.starting
