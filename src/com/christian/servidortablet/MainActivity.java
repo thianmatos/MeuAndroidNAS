@@ -57,6 +57,26 @@ public class MainActivity extends Activity {
     private static int SOFT = Color.rgb(238, 245, 238);
     private static boolean darkMode = false;
     private boolean mineMode = false;
+    private boolean camMode = false;
+    private TextView camStatusView;
+    private TextView camLogView;
+    private Button camToggleButton;
+    private EditText camNameField;
+    private EditText camIpField;
+    private EditText camUserField;
+    private EditText camPassField;
+    private EditText camStreamField;
+    private int camChannel = 0;
+    private android.widget.VideoView camLiveView;
+    private android.widget.VideoView camRecView;
+    private TextView camLiveStatus;
+    private LinearLayout camRecordingsList;
+    private RadioGroup camStorageGroup;
+    private LinearLayout camChannelList;
+    private TextView camEditTitle;
+    private TextView camSiteView;
+    private String camListSignature = "";
+    private android.widget.CheckBox camMotionCheck;
     private TextView mineStatusView;
     private TextView mineAddressView;
     private TextView mineLogView;
@@ -90,17 +110,38 @@ public class MainActivity extends Activity {
     private final Runnable refresher = new Runnable() {
         @Override
         public void run() {
-            refreshUi();
-            if (mineMode) refreshMineUi();
+            try {
+                refreshUi();
+                if (mineMode) refreshMineUi();
+                if (camMode) refreshCamUi();
+            } catch (Exception ignored) {
+            }
             handler.postDelayed(this, 1000);
         }
     };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        final android.content.SharedPreferences crashPrefs =
+                getSharedPreferences("nas", MODE_PRIVATE);
+        String lastCrash = crashPrefs.getString("ultimo_erro", "");
+        if (lastCrash != null && !lastCrash.isEmpty()) {
+            crashPrefs.edit().remove("ultimo_erro").apply();
+            Toast.makeText(this, "Ultimo erro: " + lastCrash, Toast.LENGTH_LONG).show();
+        }
+        Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+            @Override public void uncaughtException(Thread t, Throwable e) {
+                crashPrefs.edit().putString("ultimo_erro",
+                        e.getClass().getSimpleName() + ": " + e.getMessage()).apply();
+                android.os.Process.killProcess(android.os.Process.myPid());
+            }
+        });
         super.onCreate(savedInstanceState);
         darkMode = getSharedPreferences("nas", MODE_PRIVATE).getBoolean("tema_escuro", false);
-        mineMode = getSharedPreferences("nas", MODE_PRIVATE).getBoolean("modo_mine", false);
+        int modo = getSharedPreferences("nas", MODE_PRIVATE).getInt("modo", -1);
+        if (modo < 0) modo = getSharedPreferences("nas", MODE_PRIVATE).getBoolean("modo_mine", false) ? 1 : 0;
+        mineMode = modo == 1;
+        camMode = modo == 2;
         if (darkMode) {
             DARK = Color.rgb(240, 247, 240);
             MUTED = Color.rgb(160, 175, 165);
@@ -131,14 +172,17 @@ public class MainActivity extends Activity {
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
         ImageView headerIcon = new ImageView(this);
-        int iconId = mineMode ? R.drawable.mine_icon : (darkMode ? R.drawable.splash_icon_dark : R.drawable.splash_icon);
+        int iconId = camMode ? R.drawable.cam_icon : mineMode ? R.drawable.mine_icon : (darkMode ? R.drawable.splash_icon_dark : R.drawable.splash_icon);
         if (iconId != 0) headerIcon.setImageResource(iconId);
+        headerIcon.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showModePicker(); }
+        });
         header.addView(headerIcon, new LinearLayout.LayoutParams(dp(58), dp(58)));
         LinearLayout headerTexts = new LinearLayout(this);
         headerTexts.setOrientation(LinearLayout.VERTICAL);
         headerTexts.setPadding(dp(14), 0, 0, 0);
-        TextView title = text(mineMode ? "Meu Android Mine" : "Meu Android NAS", 27, DARK, true);
-        TextView subtitle = text(mineMode ? "Servidor Minecraft Bedrock local" : "Seus arquivos na sua rede Wi-Fi", 15, MUTED, false);
+        TextView title = text(camMode ? "Meu Android Cam" : mineMode ? "Meu Android Mine" : "Meu Android NAS", 27, DARK, true);
+        TextView subtitle = text(camMode ? "NVR para cameras ONVIF" : mineMode ? "Servidor Minecraft Bedrock local" : "Seus arquivos na sua rede Wi-Fi", 15, MUTED, false);
         headerTexts.addView(title);
         headerTexts.addView(subtitle);
         header.addView(headerTexts, new LinearLayout.LayoutParams(
@@ -377,7 +421,7 @@ public class MainActivity extends Activity {
         splashIcon.setLayoutParams(iconParams);
         splash.addView(splashIcon);
 
-        TextView splashTitle = text(mineMode ? "Meu Android Mine" : "Meu Android NAS", 30, DARK, true);
+        TextView splashTitle = text(camMode ? "Meu Android Cam" : mineMode ? "Meu Android Mine" : "Meu Android NAS", 30, DARK, true);
         splashTitle.setGravity(Gravity.CENTER);
         splashTitle.setPadding(0, dp(24), 0, dp(8));
         splash.addView(splashTitle);
@@ -585,6 +629,9 @@ public class MainActivity extends Activity {
             mineHeader.setGravity(Gravity.CENTER_VERTICAL);
             ImageView mineIcon = new ImageView(this);
             mineIcon.setImageResource(R.drawable.mine_icon);
+            mineIcon.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { showModePicker(); }
+            });
             mineHeader.addView(mineIcon, new LinearLayout.LayoutParams(dp(58), dp(58)));
             LinearLayout mineTexts = new LinearLayout(this);
             mineTexts.setOrientation(LinearLayout.VERTICAL);
@@ -659,6 +706,168 @@ public class MainActivity extends Activity {
             mineScroll.addView(mineRoot);
         }
 
+
+        // ----- Modo Cam (cadastro de canais; assistir e pelo site) -----
+        final ScrollView camScroll = new ScrollView(this);
+        camScroll.setBackgroundColor(BG);
+        camScroll.setFillViewport(true);
+        if (camMode) {
+            final android.content.SharedPreferences prefs = getSharedPreferences("nas", MODE_PRIVATE);
+            LinearLayout camRoot = new LinearLayout(this);
+            camRoot.setOrientation(LinearLayout.VERTICAL);
+            camRoot.setPadding(pad, pad, pad, pad);
+            camRoot.setBackgroundColor(BG);
+            LinearLayout camHeader = new LinearLayout(this);
+            camHeader.setOrientation(LinearLayout.HORIZONTAL);
+            camHeader.setGravity(Gravity.CENTER_VERTICAL);
+            ImageView camIcon = new ImageView(this);
+            camIcon.setImageResource(R.drawable.cam_icon);
+            camIcon.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { showModePicker(); }
+            });
+            camHeader.addView(camIcon, new LinearLayout.LayoutParams(dp(58), dp(58)));
+            LinearLayout camTexts = new LinearLayout(this);
+            camTexts.setOrientation(LinearLayout.VERTICAL);
+            camTexts.setPadding(dp(14), 0, 0, 0);
+            camTexts.addView(text("Meu Android Cam", 27, DARK, true));
+            camTexts.addView(text("Cadastro de cameras ONVIF", 15, MUTED, false));
+            camHeader.addView(camTexts, new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            Button camSettings = new Button(this);
+            camSettings.setText("");
+            camSettings.setBackgroundColor(SOFT);
+            camSettings.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_settings, 0, 0, 0);
+            camSettings.setPadding(dp(14), dp(10), dp(14), dp(10));
+            camSettings.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { showSettings(); }
+            });
+            camHeader.addView(camSettings);
+            camRoot.addView(camHeader);
+
+            LinearLayout siteCard = card();
+            siteCard.addView(text("Assistir pelo site local", 20, DARK, true));
+            camSiteView = text("", 16, MUTED, false);
+            camSiteView.setPadding(0, dp(8), 0, 0);
+            siteCard.addView(camSiteView);
+            siteCard.addView(text("Ligue o servidor na aba NAS e abra esse endereco em outro "
+                    + "Dispositivo: la fica so o ao vivo. "
+                    + "Aqui no app ficam so o cadastro dos canais e o acompanhamento.",
+                    14, MUTED, false));
+            camRoot.addView(siteCard);
+            final LinearLayout camTabs = new LinearLayout(this);
+            camTabs.setOrientation(LinearLayout.HORIZONTAL);
+            final Button tabChannels = button("Canais", true);
+            final Button tabRecordings = button("Gravações", false);
+            camTabs.addView(tabChannels, new LinearLayout.LayoutParams(0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            camTabs.addView(tabRecordings, new LinearLayout.LayoutParams(0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            camRoot.addView(camTabs);
+            final LinearLayout recordingsCard = card();
+            recordingsCard.addView(text("Gravações", 20, DARK, true));
+            final LinearLayout recordingsList = new LinearLayout(this);
+            recordingsList.setOrientation(LinearLayout.VERTICAL);
+            recordingsCard.addView(recordingsList);
+            recordingsCard.setVisibility(View.GONE);
+
+            final LinearLayout listCard = card();
+            listCard.addView(text("Canais", 20, DARK, true));
+            camChannelList = new LinearLayout(this);
+            camChannelList.setOrientation(LinearLayout.VERTICAL);
+            listCard.addView(camChannelList);
+            camRoot.addView(listCard);
+
+            final LinearLayout editCard = card();
+            camEditTitle = text("Canal 1", 20, DARK, true);
+            editCard.addView(camEditTitle);
+            camStatusView = text("Parado", 16, MUTED, false);
+            camStatusView.setPadding(0, dp(6), 0, dp(4));
+            editCard.addView(camStatusView);
+            camNameField = camField(editCard, "Nome da camera", "", false);
+            camIpField = camField(editCard, "IP da camera (ex.: 192.168.10.50)", "", false);
+            camUserField = camField(editCard, "Usuario", "admin", false);
+            camPassField = camField(editCard, "Senha da conexao NVR", "", true);
+            camStreamField = camField(editCard, "Stream (onvif1 = qualidade alta, onvif2 = leve)", "onvif1", false);
+            editCard.addView(text("Na camera Yoosee: app Yoosee, configuracoes da camera, "
+                    + "ative a conexao NVR/ONVIF e defina a senha.", 14, MUTED, false));
+            camMotionCheck = new android.widget.CheckBox(this);
+            camMotionCheck.setText("Gravar so com movimento (descarta segmentos parados)");
+            camMotionCheck.setTextColor(DARK);
+            editCard.addView(camMotionCheck);
+            camToggleButton = button("Iniciar gravacao", true);
+            camToggleButton.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    int ch = camChannel;
+                    saveCamChannel(ch);
+                    if (CamRecorder.session(ch).running || CamRecorder.session(ch).starting) {
+                        CamRecorder.stop(ch);
+                    } else {
+                        CamRecorder.session(ch).motionOnly = camMotionCheck.isChecked();
+                        CamRecorder.start(MainActivity.this, ch,
+                                camNameField.getText().toString().trim(),
+                                camIpField.getText().toString().trim(),
+                                camUserField.getText().toString().trim(),
+                                camPassField.getText().toString(),
+                                camStreamField.getText().toString().trim(),
+                                prefs.getString("cam_storage", ""));
+                    }
+                    refreshCamUi();
+                }
+            });
+            editCard.addView(camToggleButton);
+            camRoot.addView(editCard);
+
+            final LinearLayout camStorageCard = card();
+            camStorageCard.addView(text("Local de gravacao", 20, DARK, true));
+            camStorageCard.addView(text("Interno, cartao SD, pendrive ou HD externo "
+                    + "(pode ser por hub USB).", 14, MUTED, false));
+            camStorageGroup = new RadioGroup(this);
+            camStorageCard.addView(camStorageGroup);
+            Button refreshCamStorages = button("Atualizar lista de armazenamentos", false);
+            refreshCamStorages.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { buildCamStorageOptions(); }
+            });
+            camStorageCard.addView(refreshCamStorages);
+            camRoot.addView(camStorageCard);
+
+            final LinearLayout camLogCard = card();
+            camLogCard.addView(text("Registro do canal", 20, DARK, true));
+            camLogView = text("", 13, MUTED, false);
+            camLogView.setPadding(0, dp(8), 0, 0);
+            camLogCard.addView(camLogView);
+            camRoot.addView(camLogCard);
+            camRoot.addView(recordingsCard);
+            tabChannels.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    styleButton(tabChannels, true);
+                    styleButton(tabRecordings, false);
+                    recordingsCard.setVisibility(View.GONE);
+                    listCard.setVisibility(View.VISIBLE);
+                    editCard.setVisibility(View.VISIBLE);
+                    camStorageCard.setVisibility(View.VISIBLE);
+                    camLogCard.setVisibility(View.VISIBLE);
+                }
+            });
+            tabRecordings.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    styleButton(tabRecordings, true);
+                    styleButton(tabChannels, false);
+                    recordingsCard.setVisibility(View.VISIBLE);
+                    listCard.setVisibility(View.GONE);
+                    editCard.setVisibility(View.GONE);
+                    camStorageCard.setVisibility(View.GONE);
+                    camLogCard.setVisibility(View.GONE);
+                    buildRecordingsList(recordingsList);
+                }
+            });
+            camRoot.addView(text("Dicas: deixe o Dispositivo Android na tomada e no Wi-Fi. "
+                    + "Desative a otimizacao de bateria para o app.\n\nBy @thianmatos", 15, MUTED, false));
+            camScroll.addView(camRoot);
+            loadCamChannel(0);
+            buildCamStorageOptions();
+            refreshCamChannelList();
+        }
+
         final FrameLayout frame = new FrameLayout(this);
         frame.addView(scroll);
         frame.addView(storageScroll);
@@ -667,6 +876,11 @@ public class MainActivity extends Activity {
         if (mineMode) {
             tabBar.setVisibility(View.GONE);
             frame.addView(mineScroll, new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        }
+        if (camMode) {
+            tabBar.setVisibility(View.GONE);
+            frame.addView(camScroll, new FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         }
         frame.addView(splash, new FrameLayout.LayoutParams(
@@ -702,6 +916,9 @@ public class MainActivity extends Activity {
             @Override
             public void run() {
                 checkForUpdates(false);
+        if (!getSharedPreferences("nas", MODE_PRIVATE).getBoolean("tutorial_visto", false)) {
+            showTutorial(0);
+        }
             }
         }, 3300);
     }
@@ -747,6 +964,20 @@ public class MainActivity extends Activity {
         return view;
     }
 
+    private void styleButton(Button button, boolean primary) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(16));
+        if (primary) {
+            bg.setColor(GREEN);
+            button.setTextColor(Color.WHITE);
+        } else {
+            bg.setColor(SOFT);
+            bg.setStroke(dp(1), darkMode ? Color.rgb(45,60,48) : Color.rgb(215,228,215));
+            button.setTextColor(DARK);
+        }
+        button.setBackground(bg);
+    }
+
     private Button button(String label, boolean primary) {
         Button button = new Button(this);
         button.setText(ServerService.translate(this, label));
@@ -770,6 +1001,305 @@ public class MainActivity extends Activity {
         return button;
     }
 
+
+    private EditText camField(LinearLayout parent, String label, String value, boolean password) {
+        TextView labelView = text(label, 15, MUTED, false);
+        labelView.setPadding(0, dp(10), 0, dp(4));
+        parent.addView(labelView);
+        EditText field = new EditText(this);
+        field.setSingleLine(true);
+        field.setText(value);
+        if (password) field.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        parent.addView(field);
+        return field;
+    }
+
+    private void saveCamChannel(int ch) {
+        if (camNameField == null) return;
+        getSharedPreferences("nas", MODE_PRIVATE).edit()
+                .putString("cam_ch" + ch + "_nome", camNameField.getText().toString().trim())
+                .putString("cam_ch" + ch + "_ip", camIpField.getText().toString().trim())
+                .putString("cam_ch" + ch + "_user", camUserField.getText().toString().trim())
+                .putString("cam_ch" + ch + "_pass", camPassField.getText().toString())
+                .putString("cam_ch" + ch + "_stream", camStreamField.getText().toString().trim())
+                .putBoolean("cam_ch" + ch + "_motion", camMotionCheck != null && camMotionCheck.isChecked())
+                .apply();
+    }
+
+    private void loadCamChannel(int ch) {
+        android.content.SharedPreferences prefs = getSharedPreferences("nas", MODE_PRIVATE);
+        String nome = prefs.getString("cam_ch" + ch + "_nome", null);
+        if (nome == null && ch == 0) nome = prefs.getString("cam_nome", "Camera 1");
+        camNameField.setText(nome == null ? "Camera " + (ch + 1) : nome);
+        String ip = prefs.getString("cam_ch" + ch + "_ip", null);
+        if (ip == null && ch == 0) ip = prefs.getString("cam_ip", "");
+        camIpField.setText(ip == null ? "" : ip);
+        String user = prefs.getString("cam_ch" + ch + "_user", null);
+        if (user == null && ch == 0) user = prefs.getString("cam_user", "admin");
+        camUserField.setText(user == null ? "admin" : user);
+        String pass = prefs.getString("cam_ch" + ch + "_pass", null);
+        if (pass == null && ch == 0) pass = prefs.getString("cam_pass", "");
+        camPassField.setText(pass == null ? "" : pass);
+        String stream = prefs.getString("cam_ch" + ch + "_stream", null);
+        if (stream == null && ch == 0) stream = prefs.getString("cam_stream", "onvif1");
+        camStreamField.setText(stream == null ? "onvif1" : stream);
+        if (camMotionCheck != null)
+            camMotionCheck.setChecked(prefs.getBoolean("cam_ch" + ch + "_motion", false));
+    }
+
+    private void playLive(int ch) {
+        android.content.SharedPreferences prefs = getSharedPreferences("nas", MODE_PRIVATE);
+        String ip = prefs.getString("cam_ch" + ch + "_ip", ch == 0 ? prefs.getString("cam_ip", "") : "");
+        String user = prefs.getString("cam_ch" + ch + "_user", "admin");
+        String pass = prefs.getString("cam_ch" + ch + "_pass", ch == 0 ? prefs.getString("cam_pass", "") : "");
+        if (ip == null || ip.isEmpty()) {
+            camLiveStatus.setText("Canal " + (ch + 1) + " nao configurado. Configure na aba Canais.");
+            return;
+        }
+        // ao vivo usa o stream leve (onvif2) pra nao pesar
+        String url = "rtsp://" + user + ":" + pass + "@" + ip + ":554/onvif2";
+        camLiveStatus.setText("Conectando no canal " + (ch + 1) + "...");
+        camLiveView.setVideoURI(Uri.parse(url));
+        camLiveView.setOnPreparedListener(new android.media.MediaPlayer.OnPreparedListener() {
+            @Override public void onPrepared(android.media.MediaPlayer mp) {
+                camLiveStatus.setText("Ao vivo.");
+                camLiveView.start();
+            }
+        });
+        camLiveView.setOnErrorListener(new android.media.MediaPlayer.OnErrorListener() {
+            @Override public boolean onError(android.media.MediaPlayer mp, int what, int extra) {
+                camLiveStatus.setText("Nao consegui mostrar ao vivo (a camera pode usar H.265). "
+                        + "A gravacao continua funcionando na aba Canais.");
+                return true;
+            }
+        });
+        camLiveView.requestFocus();
+        camLiveView.start();
+    }
+
+    private void buildCamStorageOptions() {
+        if (camStorageGroup == null) return;
+        camStorageGroup.removeAllViews();
+        final android.content.SharedPreferences prefs = getSharedPreferences("nas", MODE_PRIVATE);
+        String selected = prefs.getString("cam_storage", "");
+        for (final String[] volume : ServerService.storageVolumes(this)) {
+            if (volume[1].equals("ALL")) continue;
+            RadioButton radio = new RadioButton(this);
+            radio.setText(volume[0]);
+            radio.setTextColor(DARK);
+            radio.setChecked(volume[1].equals(selected));
+            radio.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    prefs.edit().putString("cam_storage", volume[1]).apply();
+                }
+            });
+            camStorageGroup.addView(radio);
+        }
+    }
+
+    private void refreshRecordings() {
+        if (camRecordingsList == null) return;
+        camRecordingsList.removeAllViews();
+        String base = getSharedPreferences("nas", MODE_PRIVATE).getString("cam_storage", "");
+        File root = new File(base == null || base.isEmpty()
+                ? Environment.getExternalStorageDirectory() : new File(base), "MeuAndroidCam");
+        java.util.List<File> files = new java.util.ArrayList<>();
+        File[] camDirs = root.listFiles();
+        if (camDirs != null) {
+            for (File dir : camDirs) {
+                File[] mp4s = dir.listFiles();
+                if (mp4s == null) continue;
+                for (File f : mp4s) if (f.getName().endsWith(".mp4")) files.add(f);
+            }
+        }
+        java.util.Collections.sort(files, new Comparator<File>() {
+            @Override public int compare(File a, File b) {
+                return Long.compare(b.lastModified(), a.lastModified());
+            }
+        });
+        if (files.isEmpty()) {
+            camRecordingsList.addView(text("Nenhuma gravacao neste local ainda.", 15, MUTED, false));
+            return;
+        }
+        for (final File file : files) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            TextView label = text(file.getParentFile().getName() + "  " + file.getName()
+                    + "  (" + (file.length() / 1024 / 1024) + " MB)", 14, DARK, false);
+            row.addView(label, new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            Button play = new Button(this);
+            play.setText("Assistir");
+            play.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    camRecView.setVideoPath(file.getAbsolutePath());
+                    camRecView.setMediaController(new android.widget.MediaController(MainActivity.this));
+                    camRecView.requestFocus();
+                    camRecView.start();
+                }
+            });
+            row.addView(play, new LinearLayout.LayoutParams(dp(110), LinearLayout.LayoutParams.WRAP_CONTENT));
+            Button delete = new Button(this);
+            delete.setText("Excluir");
+            delete.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    file.delete();
+                }
+            });
+            row.addView(delete);
+            camRecordingsList.addView(row);
+        }
+    }
+
+    private void refreshCamChannelList() {
+        if (camChannelList == null) return;
+        StringBuilder sig = new StringBuilder().append(camChannel);
+        for (int i = 0; i < CamRecorder.MAX_CHANNELS; i++) {
+            CamRecorder.Session ss = CamRecorder.session(i);
+            sig.append('|').append(ss.running).append(ss.starting);
+        }
+        if (sig.toString().equals(camListSignature) && camChannelList.getChildCount() > 0) return;
+        camListSignature = sig.toString();
+        camChannelList.removeAllViews();
+        android.content.SharedPreferences prefs = getSharedPreferences("nas", MODE_PRIVATE);
+        for (int i = 0; i < CamRecorder.MAX_CHANNELS; i++) {
+            final int ch = i;
+            String nome = prefs.getString("cam_ch" + ch + "_nome",
+                    ch == 0 ? prefs.getString("cam_nome", "Camera 1") : "Camera " + (ch + 1));
+            String ip = prefs.getString("cam_ch" + ch + "_ip",
+                    ch == 0 ? prefs.getString("cam_ip", "") : "");
+            CamRecorder.Session session = CamRecorder.session(ch);
+            String estado = session.running ? "gravando"
+                    : session.starting ? "conectando" : "parado";
+            Button row = new Button(this);
+            row.setText("Canal " + (ch + 1) + " - " + nome
+                    + (ip == null || ip.isEmpty() ? " (sem camera)" : " - " + ip)
+                    + " - " + estado);
+            row.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            row.setBackgroundColor(ch == camChannel ? GREEN : SOFT);
+            row.setTextColor(ch == camChannel ? Color.BLACK : DARK);
+            LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            rp.topMargin = dp(6);
+            row.setLayoutParams(rp);
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    saveCamChannel(camChannel);
+                    camChannel = ch;
+                    loadCamChannel(ch);
+                    refreshCamUi();
+                }
+            });
+            camChannelList.addView(row);
+        }
+    }
+
+    private void buildRecordingsList(LinearLayout list) {
+        list.removeAllViews();
+        String storage = getSharedPreferences("nas", MODE_PRIVATE)
+                .getString("cam_storage", "");
+        java.io.File base = storage == null || storage.isEmpty()
+                ? android.os.Environment.getExternalStorageDirectory()
+                : new java.io.File(storage);
+        java.util.List<java.io.File> files = new java.util.ArrayList<java.io.File>();
+        java.util.List<java.io.File> roots = new java.util.ArrayList<java.io.File>();
+        roots.add(new java.io.File(base, "MeuAndroidCam"));
+        java.io.File internal = new java.io.File(
+                android.os.Environment.getExternalStorageDirectory(), "MeuAndroidCam");
+        if (!roots.get(0).getAbsolutePath().equals(internal.getAbsolutePath())) {
+            roots.add(internal);
+        }
+        StringBuilder searched = new StringBuilder();
+        for (java.io.File root : roots) {
+            searched.append(root.getAbsolutePath()).append("\n");
+            java.io.File[] cams = root.listFiles();
+            if (cams == null) continue;
+            for (java.io.File cam : cams) {
+                if (cam.isFile() && cam.getName().endsWith(".mp4")) files.add(cam);
+                java.io.File[] mp4s = cam.listFiles();
+                if (mp4s == null) continue;
+                for (java.io.File f : mp4s) {
+                    if (f.getName().endsWith(".mp4")) files.add(f);
+                }
+            }
+        }
+        java.util.Collections.sort(files, new java.util.Comparator<java.io.File>() {
+            @Override public int compare(java.io.File a, java.io.File b) {
+                return Long.compare(b.lastModified(), a.lastModified());
+            }
+        });
+        if (files.isEmpty()) {
+            list.addView(text("Nenhuma gravação encontrada em:\n" + searched
+                    + "Se a pasta existe mas nao abre, permita o acesso a todos "
+                    + "os arquivos para o app nas configuracoes do Android.",
+                    15, MUTED, false));
+            return;
+        }
+        for (final java.io.File f : files) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            TextView label = text(f.getParentFile().getName() + "\n" + f.getName(),
+                    14, DARK, false);
+            row.addView(label, new LinearLayout.LayoutParams(0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            Button play = button("Assistir", true);
+            play.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    try {
+                        android.net.Uri uri = new android.net.Uri.Builder()
+                                .scheme("content")
+                                .authority("com.christian.servidortablet.files")
+                                .appendPath("video.mp4")
+                                .appendQueryParameter("path", f.getAbsolutePath())
+                                .build();
+                        android.content.Intent intent = new android.content.Intent(
+                                android.content.Intent.ACTION_VIEW);
+                        intent.setDataAndType(uri, "video/mp4");
+                        intent.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        startActivity(android.content.Intent.createChooser(
+                                intent, "Escolha um reprodutor"));
+                    } catch (Exception e) {
+                        Toast.makeText(MainActivity.this,
+                                "Nenhum player de video encontrado",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                }
+            });
+            row.addView(play, new LinearLayout.LayoutParams(dp(110), LinearLayout.LayoutParams.WRAP_CONTENT));
+            Button del = button("Excluir", false);
+            del.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    f.delete();
+                    buildRecordingsList(list);
+                }
+            });
+            row.addView(del, new LinearLayout.LayoutParams(dp(90), LinearLayout.LayoutParams.WRAP_CONTENT));
+            list.addView(row);
+        }
+    }
+
+    private void refreshCamUi() {
+        if (camStatusView == null) return;
+        CamRecorder.Session session = CamRecorder.session(camChannel);
+        camStatusView.setText("Canal " + (camChannel + 1) + ": "
+                + (session.starting ? "Conectando..."
+                : session.running ? "Gravando: " + session.currentFile : "Parado"));
+        camToggleButton.setText(session.running || session.starting
+                ? "Parar gravação" : "Iniciar gravação");
+        styleButton(camToggleButton, session.running || session.starting);
+        String log = CamRecorder.log(camChannel);
+        if (!log.contentEquals(camLogView.getText())) camLogView.setText(log);
+        if (camEditTitle != null) camEditTitle.setText("Canal " + (camChannel + 1));
+        if (camSiteView != null) {
+            String ip = ServerService.localAddress();
+            camSiteView.setText(ip.isEmpty() ? "Endereco: (Wi-Fi nao detectado)"
+                    : "http://" + ip + ":8080/cameras");
+        }
+        refreshCamChannelList();
+    }
 
     private void refreshMineUi() {
         if (mineStatusView == null) return;
@@ -802,28 +1332,136 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void showModePicker() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER);
+        row.setPadding(dp(16), dp(16), dp(16), dp(8));
+        final android.app.AlertDialog[] holder = new android.app.AlertDialog[1];
+        int[] icons = {darkMode ? R.drawable.splash_icon_dark : R.drawable.splash_icon,
+                R.drawable.mine_icon, R.drawable.cam_icon};
+        String[] names = {"NAS", "Mine", "Cam"};
+        for (int i = 0; i < 3; i++) {
+            final int mode = i;
+            LinearLayout cell = new LinearLayout(this);
+            cell.setOrientation(LinearLayout.VERTICAL);
+            cell.setGravity(Gravity.CENTER);
+            ImageView img = new ImageView(this);
+            img.setImageResource(icons[i]);
+            cell.addView(img, new LinearLayout.LayoutParams(dp(84), dp(84)));
+            TextView label = text(names[i], 16, DARK, true);
+            label.setGravity(Gravity.CENTER);
+            cell.addView(label);
+            cell.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (holder[0] != null) holder[0].dismiss();
+                    getSharedPreferences("nas", MODE_PRIVATE).edit()
+                            .putInt("modo", mode).apply();
+                    recreate();
+                }
+            });
+            row.addView(cell, new LinearLayout.LayoutParams(0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        holder[0] = new android.app.AlertDialog.Builder(this)
+                .setTitle(ServerService.translate(this, "Escolha o modo"))
+                .setView(row)
+                .show();
+    }
+
+    private void showTutorial(final int page) {
+        final String[][] pages = {
+            {"Bem-vindo ao Meu Android NAS",
+             "Transforme um celular Android antigo em servidor da sua casa: "
+             + "arquivos, backup, Minecraft e cameras de seguranca, tudo na sua rede Wi-Fi.\n\nBy @thianmatos"},
+            {"Modo NAS: seus arquivos",
+             "Ligue o servidor e acesse os arquivos pelo navegador de outro Dispositivo, "
+             + "pelo Windows (Explorador de Arquivos) ou por gerenciador de arquivos do celular (FTP/WebDAV)."},
+            {"Armazenamentos e senhas",
+             "Escolha o que fica disponivel na rede: memoria interna, cartao SD, pendrive "
+             + "ou HD externo (ate por hub USB), ou todos de uma vez. Coloque senha nas pastas que quiser proteger."},
+            {"Backup automatico",
+             "O servidor copia uma pasta para pendrives/HDs sozinho, e outro celular com o app "
+             + "pode fazer backup automatico para ele, sem navegador."},
+            {"Trocar de modo",
+             "Toque no logo no canto superior esquerdo: abre um pop-up com os logos "
+             + "NAS, Mine e Cam. Toque no logo do modo que voce quer."},
+            {"Modo Mine: Minecraft Bedrock",
+             "Servidor local de Minecraft Bedrock na sua Wi-Fi. Ligue, adicione o servidor "
+             + "no jogo com o endereco mostrado e a porta 19132 (entre logado na conta Microsoft/Xbox). "
+             + "Da para importar mundo .mcworld."},
+            {"Modo Cam: cameras ONVIF",
+             "Cadastre ate 10 cameras (ex.: Yoosee com conexao NVR ativada), escolha onde gravar "
+             + "e inicie a gravacao de cada canal. Grava de 1 em 1 minuto, reconecta sozinho "
+             + "se cair a rede/energia e apaga as gravacoes antigas quando o armazenamento enche."},
+            {"Assistir as gravacoes",
+             "No site local, menu Camera Viewer: escolha a camera e o dia, use a linha do tempo "
+             + "com agulha e assista em sequencia, quase ao vivo. No app, aba Gravacoes "
+             + "permite assistir escolhendo um reprodutor."},
+            {"Configuracoes",
+             "Na engrenagem: idioma (portugues, ingles, espanhol), senha de acesso, "
+             + "modo escuro, verificar atualizacoes e este tutorial."}
+        };
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(16), dp(20), dp(8));
+        box.addView(text(pages[page][0], 22, DARK, true));
+        TextView body = text(pages[page][1], 16, MUTED, false);
+        body.setPadding(0, dp(12), 0, dp(12));
+        box.addView(body);
+        box.addView(text((page + 1) + " / " + pages.length, 13, MUTED, false));
+        final android.app.AlertDialog[] holder = new android.app.AlertDialog[1];
+        LinearLayout buttons = new LinearLayout(this);
+        buttons.setOrientation(LinearLayout.HORIZONTAL);
+        Button skip = button("Pular", false);
+        skip.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                getSharedPreferences("nas", MODE_PRIVATE).edit()
+                        .putBoolean("tutorial_visto", true).apply();
+                if (holder[0] != null) holder[0].dismiss();
+            }
+        });
+        Button next = button(page + 1 >= pages.length ? "Concluir" : "Próxima", true);
+        next.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (holder[0] != null) holder[0].dismiss();
+                if (page + 1 >= pages.length) {
+                    getSharedPreferences("nas", MODE_PRIVATE).edit()
+                            .putBoolean("tutorial_visto", true).apply();
+                } else {
+                    showTutorial(page + 1);
+                }
+            }
+        });
+        buttons.addView(skip, new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        buttons.addView(next, new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        box.addView(buttons);
+        holder[0] = new android.app.AlertDialog.Builder(this).setView(box)
+                .setCancelable(false).show();
+    }
+
     private void showSettings() {
         final String[] options = {
                 ServerService.translate(this, "Idioma") + "  🇧🇷 🇺🇸 🇪🇸",
                 ServerService.translate(this, "Criar senha de acesso"),
                 ServerService.translate(this, "Verificar atualizações"),
                 ServerService.translate(this, darkMode ? "Modo claro" : "Modo escuro"),
-                mineMode ? "NAS?" : "Mine?"
+                "Tutorial"
         };
         new AlertDialog.Builder(this)
                 .setTitle(ServerService.translate(this, "Configurações"))
                 .setItems(options, new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
-                        if (which == 0) {
+                        if (which == 4) {
+                            showTutorial(0);
+                        } else if (which == 0) {
                             showLanguageDialog();
                         } else if (which == 3) {
                             getSharedPreferences("nas", MODE_PRIVATE).edit()
                                     .putBoolean("tema_escuro", !darkMode).apply();
-                            recreate();
-                        } else if (which == 4) {
-                            getSharedPreferences("nas", MODE_PRIVATE).edit()
-                                    .putBoolean("modo_mine", !mineMode).apply();
                             recreate();
                         } else if (which == 2) {
                             checkForUpdates(true);
@@ -1455,6 +2093,7 @@ public class MainActivity extends Activity {
                 addressView.setText("http://" + ip + ":" + ServerService.PORT);
             }
             toggleButton.setText(ServerService.translate(this, "Desligar servidor"));
+            styleButton(toggleButton, true);
         } else {
             statusView.setText(ServerService.translate(this, "○ Servidor desligado"));
             statusView.setTextColor(Color.rgb(217, 119, 6));
@@ -1464,6 +2103,7 @@ public class MainActivity extends Activity {
                 addressView.setText(ServerService.translate(this, "Toque em “Ligar servidor” para começar."));
             }
             toggleButton.setText(ServerService.translate(this, "Ligar servidor"));
+            styleButton(toggleButton, false);
         }
 
         String host = ip.isEmpty() ? "IP-do-Dispositivo-Android" : ip;
