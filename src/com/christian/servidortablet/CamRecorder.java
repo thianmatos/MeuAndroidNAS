@@ -162,11 +162,20 @@ public class CamRecorder {
                 } finally {
                     try { probe.close(); } catch (Exception ignored) {}
                 }
-                String info = onvifCall(candidate, user, pass,
-                        "<GetDeviceInformation xmlns=\"http://www.onvif.org/ver10/device/wsdl\"/>");
-                if (info == null) continue;
-                String foundSerial = extractTag(info, "SerialNumber");
-                if (foundSerial.isEmpty()) foundSerial = extractTag(info, "HardwareId");
+                String foundSerial = cameraIdentity(candidate, user, pass);
+                if (foundSerial.isEmpty()) continue;
+                // nunca rouba a camera de outro canal
+                boolean claimedByOther = false;
+                for (int other = 0; other < MAX_CHANNELS; other++) {
+                    if (other == channel) continue;
+                    String otherSerial = ctx.getSharedPreferences("nas", Context.MODE_PRIVATE)
+                            .getString("cam_ch" + other + "_serial", "");
+                    if (!foundSerial.isEmpty() && foundSerial.equals(otherSerial)) {
+                        claimedByOther = true;
+                        break;
+                    }
+                }
+                if (claimedByOther) continue;
                 if (serial == null || serial.isEmpty()) {
                     if (!foundSerial.isEmpty()) {
                         ctx.getSharedPreferences("nas", Context.MODE_PRIVATE).edit()
@@ -179,6 +188,27 @@ public class CamRecorder {
         } catch (Exception ignored) {
         }
         return null;
+    }
+
+    private static String cameraIdentity(String ip, String user, String pass) {
+        String identity = "";
+        try {
+            String net = onvifCall(ip, user, pass,
+                    "<GetNetworkInterfaces xmlns=\"http://www.onvif.org/ver10/device/wsdl\"/>");
+            if (net != null) identity = extractTag(net, "HwAddress");
+        } catch (Exception ignored) {
+        }
+        try {
+            String info = onvifCall(ip, user, pass,
+                    "<GetDeviceInformation xmlns=\"http://www.onvif.org/ver10/device/wsdl\"/>");
+            if (info != null) {
+                String serial = extractTag(info, "SerialNumber");
+                if (serial.isEmpty()) serial = extractTag(info, "HardwareId");
+                identity = identity + "|" + serial;
+            }
+        } catch (Exception ignored) {
+        }
+        return identity.replaceAll("^\\|+$", "");
     }
 
     private static String extractTag(String xml, String tag) {
@@ -259,6 +289,20 @@ public class CamRecorder {
             }
         } catch (Exception e) {
             log(session, "ONVIF nao respondeu (" + e.getMessage() + "), usando endereco padrao.");
+        }
+        // Aprende a identidade (serial) da camera deste canal na conexao boa
+        try {
+            String foundSerial = cameraIdentity(ip, user, pass);
+            if (!foundSerial.isEmpty()) {
+                String saved = ctx.getSharedPreferences("nas", Context.MODE_PRIVATE)
+                        .getString("cam_ch" + session.channel + "_serial", "");
+                if (!foundSerial.isEmpty() && (saved == null || saved.isEmpty())) {
+                    ctx.getSharedPreferences("nas", Context.MODE_PRIVATE).edit()
+                            .putString("cam_ch" + session.channel + "_serial", foundSerial).apply();
+                    log(session, "Identidade da camera registrada para este canal.");
+                }
+            }
+        } catch (Exception ignored) {
         }
         log(session, "Conectando em " + url.replaceAll("://[^@/]+@", "://") + " ...");
         Rtsp rtsp = new Rtsp();
