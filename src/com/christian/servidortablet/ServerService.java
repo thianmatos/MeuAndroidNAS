@@ -503,6 +503,14 @@ public class ServerService extends Service {
                             File target = new File(new File(destRoot, "Backup-MeuAndroidNAS"),
                                     source.getName());
                             copyBackup(source, target, totals);
+                            File received = new File(
+                                    Environment.getExternalStorageDirectory(), "Backup-Recebido");
+                            if (received.isDirectory()
+                                    && !received.getAbsolutePath().equals(source.getAbsolutePath())) {
+                                copyBackup(received, new File(
+                                        new File(destRoot, "Backup-MeuAndroidNAS"),
+                                        "Backup-Recebido"), totals);
+                            }
                             destinations++;
                         }
                         if (destinations == 0) error = "nenhum destino disponível";
@@ -1465,6 +1473,18 @@ public class ServerService extends Service {
                 return;
             }
 
+            if ("POST".equals(method) && "/backup-receber".equals(path)) {
+                if (!authed) {
+                    drain(in, contentLength);
+                    send(out, 401, "text/plain; charset=utf-8", "PIN necessário");
+                } else {
+                    handleBackupReceive(in, out, query, contentLength);
+                }
+                out.flush();
+                socket.close();
+                return;
+            }
+
             String body = "";
             if (contentLength > 0) {
                 int toRead = (int) Math.min(contentLength, 262144);
@@ -1581,6 +1601,28 @@ public class ServerService extends Service {
                     }
                     sendRedirect(out, "/arquivos?path=" + urlEncode(parentPath(target)), null);
                 }
+            } else if ("GET".equals(method) && "/backup-existe".equals(path)) {
+                if (!authed) {
+                    send(out, 401, "text/plain; charset=utf-8", "PIN necessário");
+                } else {
+                    File target = backupReceivedFile(query.getOrDefault("dispositivo", ""),
+                            query.getOrDefault("caminho", ""));
+                    long size = -1;
+                    try {
+                        size = Long.parseLong(query.getOrDefault("tamanho", "-1"));
+                    } catch (Exception ignored) {
+                    }
+                    boolean exists = target != null && target.isFile() && target.length() == size;
+                    send(out, exists ? 200 : 404, "text/plain; charset=utf-8",
+                            exists ? "existe" : "novo");
+                }
+            } else if ("POST".equals(method) && "/backup-concluido".equals(path)) {
+                if (!authed) {
+                    send(out, 401, "text/plain; charset=utf-8", "PIN necessário");
+                } else {
+                    if (backupEnabled(this)) runBackupAsync(this);
+                    send(out, 200, "text/plain; charset=utf-8", "OK");
+                }
             } else if ("GET".equals(method) && "/backup".equals(path)) {
                 if (!authed) sendRedirect(out, "/", null);
                 else send(out, 200, "text/html; charset=utf-8", backupHtml());
@@ -1679,6 +1721,52 @@ public class ServerService extends Service {
     private boolean isAuthed(Map<String, String> headers) {
         String cookie = headers.getOrDefault("cookie", "");
         return cookie.contains("sessao=" + sessionToken());
+    }
+
+
+    private File backupReceivedFile(String device, String relative) {
+        String cleanDevice = sanitizeName(device);
+        if (cleanDevice.isEmpty()) cleanDevice = "Meu Dispositivo";
+        File dir = new File(new File(Environment.getExternalStorageDirectory(),
+                "Backup-Recebido"), cleanDevice);
+        if (relative == null || relative.isEmpty()) return dir;
+        for (String segment : relative.replace("\\", "/").split("/")) {
+            String clean = sanitizeName(segment);
+            if (clean.isEmpty() || clean.equals(".") || clean.equals("..")) continue;
+            dir = new File(dir, clean);
+        }
+        return dir;
+    }
+
+    private void handleBackupReceive(BufferedInputStream in, OutputStream out,
+                                     Map<String, String> query, long contentLength)
+            throws IOException {
+        File target = backupReceivedFile(query.getOrDefault("dispositivo", ""),
+                query.getOrDefault("caminho", ""));
+        if (target == null || target.isDirectory()) {
+            drain(in, contentLength);
+            send(out, 400, "text/plain; charset=utf-8", "Destino inválido");
+            return;
+        }
+        File parent = target.getParentFile();
+        if (parent != null && !parent.exists()) parent.mkdirs();
+        FileOutputStream fos = new FileOutputStream(target);
+        byte[] buffer = new byte[65536];
+        long remaining = contentLength;
+        while (remaining > 0) {
+            int n = in.read(buffer, 0, (int) Math.min(buffer.length, remaining));
+            if (n < 0) break;
+            fos.write(buffer, 0, n);
+            remaining -= n;
+        }
+        fos.flush();
+        fos.close();
+        try {
+            long modified = Long.parseLong(query.getOrDefault("modificado", "0"));
+            if (modified > 0) target.setLastModified(modified);
+        } catch (Exception ignored) {
+        }
+        send(out, 200, "text/plain; charset=utf-8", "OK");
     }
 
     private void handleUpload(BufferedInputStream in, OutputStream out,
@@ -2377,6 +2465,36 @@ public class ServerService extends Service {
                 .append("<input name=\"intervalo\" type=\"number\" min=\"1\" value=\"")
                 .append(backupIntervalHours(this)).append("\">")
                 .append("<button type=\"submit\">Salvar</button></form></div>");
+        sb.append("<div class=\"cartao\"><h2 style=\"margin-top:0\">📲 Backup deste Dispositivo</h2>")
+                .append("<p class=\"meta\">Selecione uma pasta (ou vários arquivos) deste ")
+                .append("Dispositivo conectado. Só sobe o que ainda não está no servidor; ")
+                .append("depois o backup automático copia pros armazenamentos.</p>")
+                .append("<label>Nome deste Dispositivo</label>")
+                .append("<input id=\"bk-device\" value=\"Meu Dispositivo\">")
+                .append("<label>Pasta ou arquivos</label>")
+                .append("<input id=\"bk-files\" type=\"file\" multiple webkitdirectory>")
+                .append("<button id=\"bk-send\" type=\"button\">Enviar backup deste Dispositivo</button>")
+                .append("<p class=\"meta\" id=\"bk-status\"></p></div>")
+                .append("<script>")
+                .append("document.getElementById('bk-send').onclick=async function(){")
+                .append("var files=document.getElementById('bk-files').files;")
+                .append("var device=document.getElementById('bk-device').value||'Meu Dispositivo';")
+                .append("var status=document.getElementById('bk-status');")
+                .append("if(!files.length){status.textContent='Selecione uma pasta ou arquivos primeiro.';return;}")
+                .append("var sent=0,skipped=0;")
+                .append("for(var i=0;i<files.length;i++){var f=files[i];")
+                .append("var rel=f.webkitRelativePath||f.name;")
+                .append("status.textContent='Verificando '+(i+1)+' de '+files.length+': '+rel;")
+                .append("var q='dispositivo='+encodeURIComponent(device)+'&caminho='+encodeURIComponent(rel);")
+                .append("var check=await fetch('/backup-existe?'+q+'&tamanho='+f.size);")
+                .append("if(check.ok){skipped++;continue;}")
+                .append("status.textContent='Enviando '+(i+1)+' de '+files.length+': '+rel;")
+                .append("await fetch('/backup-receber?'+q+'&modificado='+f.lastModified,{method:'POST',body:f});")
+                .append("sent++;}")
+                .append("await fetch('/backup-concluido',{method:'POST'});")
+                .append("status.textContent='Backup concluído: '+sent+' enviados, '+skipped+' já estavam no servidor.';")
+                .append("};")
+                .append("</script>");
         sb.append("<p class=\"meta\">Também dá pra comandar pelos outros meios: no gerenciador ")
                 .append("de arquivos (FTP) use SITE BACKUP ON/OFF, ou crie um arquivo chamado ")
                 .append("backup-ativar.txt / backup-desativar.txt em qualquer pasta.</p>");
