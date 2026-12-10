@@ -5,6 +5,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -202,6 +203,7 @@ public class ServerService extends Service {
             }, "servidor-tablet-accept");
             acceptThread.start();
             startFtp();
+            startBackupScheduler();
         } catch (Exception e) {
             running = false;
             lastError = "Não consegui abrir a porta " + PORT + ": " + e.getMessage();
@@ -212,6 +214,13 @@ public class ServerService extends Service {
     private synchronized void stopServer() {
         running = false;
         stopFtp();
+        if (storageReceiver != null) {
+            try {
+                unregisterReceiver(storageReceiver);
+            } catch (Exception ignored) {
+            }
+            storageReceiver = null;
+        }
         try {
             if (serverSocket != null) serverSocket.close();
         } catch (IOException ignored) {
@@ -400,6 +409,288 @@ public class ServerService extends Service {
     private boolean isProtectedRel(String rel) {
         String folder = protectedFolderFor(rel);
         return folder != null && !UNLOCKED.get().contains(folder);
+    }
+
+
+    // ---------- Backup automático ----------
+    public static volatile boolean backupRunning = false;
+    private static java.util.Set<String> knownVolumes = null;
+    private BroadcastReceiver storageReceiver;
+
+    private static SharedPreferences nasPrefs(Context context) {
+        return context.getSharedPreferences(NAS_PREFS, Context.MODE_PRIVATE);
+    }
+
+    public static boolean backupEnabled(Context context) {
+        return nasPrefs(context).getBoolean("backup_ativo", false);
+    }
+
+    public static void setBackupEnabled(Context context, boolean enabled) {
+        nasPrefs(context).edit().putBoolean("backup_ativo", enabled).apply();
+    }
+
+    public static String backupSource(Context context) {
+        String value = nasPrefs(context).getString("backup_origem", "");
+        if (value == null || value.isEmpty()) {
+            File dcim = new File(Environment.getExternalStorageDirectory(), "DCIM");
+            return dcim.isDirectory() ? dcim.getAbsolutePath()
+                    : Environment.getExternalStorageDirectory().getAbsolutePath();
+        }
+        return value;
+    }
+
+    public static void setBackupSource(Context context, String path) {
+        nasPrefs(context).edit().putString("backup_origem", path).apply();
+    }
+
+    public static List<String> backupDestinations(Context context) {
+        List<String> result = new ArrayList<>();
+        try {
+            JSONArray array = new JSONArray(
+                    nasPrefs(context).getString("backup_destinos", "[]"));
+            for (int i = 0; i < array.length(); i++) result.add(array.getString(i));
+        } catch (Exception ignored) {
+        }
+        if (result.isEmpty()) {
+            for (String[] volume : storageVolumes(context)) {
+                if (!volume[1].isEmpty() && !ROOT_ALL.equals(volume[1])) {
+                    result.add(volume[1]);
+                }
+            }
+        }
+        return result;
+    }
+
+    public static void setBackupDestinations(Context context, List<String> paths) {
+        nasPrefs(context).edit()
+                .putString("backup_destinos", new JSONArray(paths).toString()).apply();
+    }
+
+    public static int backupIntervalHours(Context context) {
+        return Math.max(1, nasPrefs(context).getInt("backup_intervalo_h", 24));
+    }
+
+    public static void setBackupIntervalHours(Context context, int hours) {
+        nasPrefs(context).edit().putInt("backup_intervalo_h", Math.max(1, hours)).apply();
+    }
+
+    public static String backupStatus(Context context) {
+        String last = nasPrefs(context).getString("backup_ultimo", "");
+        if (backupRunning) return "Backup em andamento…";
+        if (last == null || last.isEmpty()) return "Nenhum backup feito ainda";
+        return last;
+    }
+
+    public static void runBackupAsync(final Context context) {
+        if (backupRunning) return;
+        backupRunning = true;
+        final Context app = context.getApplicationContext();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                long[] totals = new long[2]; // arquivos, bytes
+                int destinations = 0;
+                String error = "";
+                try {
+                    File source = new File(backupSource(app));
+                    if (!source.isDirectory()) {
+                        error = "pasta de origem não encontrada";
+                    } else {
+                        for (String destPath : backupDestinations(app)) {
+                            File destRoot = new File(destPath);
+                            if (!destRoot.isDirectory()) continue;
+                            if (destRoot.getAbsolutePath().startsWith(source.getAbsolutePath())) continue;
+                            File target = new File(new File(destRoot, "Backup-MeuAndroidNAS"),
+                                    source.getName());
+                            copyBackup(source, target, totals);
+                            destinations++;
+                        }
+                        if (destinations == 0) error = "nenhum destino disponível";
+                    }
+                } catch (Exception e) {
+                    error = e.getMessage() == null ? "erro" : e.getMessage();
+                }
+                String when = new SimpleDateFormat("dd/MM HH:mm", Locale.US).format(new Date());
+                String status = error.isEmpty()
+                        ? "Último backup: " + when + " · " + totals[0] + " arquivos copiados ("
+                                + formatSizeStatic(totals[1]) + ") para " + destinations
+                                + (destinations == 1 ? " armazenamento" : " armazenamentos")
+                        : "Último backup falhou (" + when + "): " + error;
+                nasPrefs(app).edit()
+                        .putString("backup_ultimo", status)
+                        .putLong("backup_ultimo_ms", System.currentTimeMillis())
+                        .apply();
+                backupRunning = false;
+            }
+        }, "meu-android-nas-backup").start();
+    }
+
+    private static void copyBackup(File source, File target, long[] totals) throws IOException {
+        if (source.isDirectory()) {
+            if (source.getName().equals("Backup-MeuAndroidNAS")) return;
+            if (!target.exists()) target.mkdirs();
+            File[] children = source.listFiles();
+            if (children == null) return;
+            for (File child : children) {
+                copyBackup(child, new File(target, child.getName()), totals);
+            }
+            return;
+        }
+        if (target.isFile() && target.length() == source.length()
+                && target.lastModified() >= source.lastModified()) {
+            return; // já está copiado e igual
+        }
+        File parent = target.getParentFile();
+        if (parent != null && !parent.exists()) parent.mkdirs();
+        FileInputStream in = new FileInputStream(source);
+        FileOutputStream out = new FileOutputStream(target);
+        byte[] buffer = new byte[65536];
+        int n;
+        while ((n = in.read(buffer)) >= 0) out.write(buffer, 0, n);
+        in.close();
+        out.flush();
+        out.close();
+        target.setLastModified(source.lastModified());
+        totals[0]++;
+        totals[1] += source.length();
+    }
+
+    private static String formatSizeStatic(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        String[] units = {"KB", "MB", "GB", "TB"};
+        double value = bytes;
+        int unit = -1;
+        while (value >= 1024 && unit < units.length - 1) {
+            value /= 1024;
+            unit++;
+        }
+        return String.format(Locale.US, "%.1f %s", value, units[unit]);
+    }
+
+    // Arquivos de controle: criar "backup-ativar.txt" (ou desativar/agora) por
+    // qualquer meio (site, Windows/WebDAV, gerenciador/FTP) comanda o backup.
+    public boolean checkBackupControlFile(String name) {
+        if (name == null) return false;
+        String clean = name.toLowerCase(Locale.US);
+        if (clean.equals("backup-ativar.txt")) {
+            setBackupEnabled(this, true);
+            runBackupAsync(this);
+            return true;
+        }
+        if (clean.equals("backup-desativar.txt")) {
+            setBackupEnabled(this, false);
+            return true;
+        }
+        if (clean.equals("backup-agora.txt")) {
+            runBackupAsync(this);
+            return true;
+        }
+        return false;
+    }
+
+    private void startBackupScheduler() {
+        knownVolumes = currentVolumePaths();
+        Thread thread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (running) {
+                    try {
+                        Thread.sleep(15000);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    if (!running) return;
+                    // Hub USB / pendrive novo conectado?
+                    java.util.Set<String> now = currentVolumePaths();
+                    if (knownVolumes != null) {
+                        for (String path : now) {
+                            if (!knownVolumes.contains(path)) {
+                                notifyNewStorage(path);
+                                if (backupEnabled(ServerService.this)) {
+                                    runBackupAsync(ServerService.this);
+                                }
+                            }
+                        }
+                    }
+                    knownVolumes = now;
+                    // Backup agendado venceu?
+                    if (backupEnabled(ServerService.this) && !backupRunning) {
+                        long last = nasPrefs(ServerService.this).getLong("backup_ultimo_ms", 0);
+                        long due = last + backupIntervalHours(ServerService.this) * 3600000L;
+                        if (System.currentTimeMillis() >= due) {
+                            runBackupAsync(ServerService.this);
+                        }
+                    }
+                }
+            }
+        }, "meu-android-nas-backup-agenda");
+        thread.start();
+
+        storageReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                java.util.Set<String> now = currentVolumePaths();
+                if (knownVolumes != null) {
+                    for (String path : now) {
+                        if (!knownVolumes.contains(path)) notifyNewStorage(path);
+                    }
+                }
+                knownVolumes = now;
+            }
+        };
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(Intent.ACTION_MEDIA_MOUNTED);
+        filter.addAction(Intent.ACTION_MEDIA_UNMOUNTED);
+        filter.addAction("android.hardware.usb.action.USB_DEVICE_ATTACHED");
+        filter.addAction("android.hardware.usb.action.USB_DEVICE_DETACHED");
+        filter.addDataScheme("file");
+        try {
+            registerReceiver(storageReceiver, filter);
+        } catch (Exception ignored) {
+            try {
+                IntentFilter usbOnly = new IntentFilter();
+                usbOnly.addAction("android.hardware.usb.action.USB_DEVICE_ATTACHED");
+                usbOnly.addAction("android.hardware.usb.action.USB_DEVICE_DETACHED");
+                registerReceiver(storageReceiver, usbOnly);
+            } catch (Exception ignoredAgain) {
+            }
+        }
+    }
+
+    private java.util.Set<String> currentVolumePaths() {
+        java.util.Set<String> paths = new java.util.HashSet<>();
+        for (String[] volume : storageVolumes(this)) {
+            if (!volume[1].isEmpty() && !ROOT_ALL.equals(volume[1])) paths.add(volume[1]);
+        }
+        return paths;
+    }
+
+    private void notifyNewStorage(String path) {
+        String label = path;
+        for (String[] volume : storageVolumes(this)) {
+            if (volume[1].equals(path)) label = volume[0];
+        }
+        try {
+            NotificationManager manager = (NotificationManager)
+                    getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager == null) return;
+            Intent open = new Intent(this, MainActivity.class);
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                flags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                    ? new Notification.Builder(this, CHANNEL_ID)
+                    : new Notification.Builder(this);
+            manager.notify(8081, builder
+                    .setContentTitle("Novo armazenamento conectado")
+                    .setContentText(label + " já está disponível no Meu Android NAS")
+                    .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+                    .setContentIntent(PendingIntent.getActivity(this, 1, open, flags))
+                    .setAutoCancel(true)
+                    .build());
+        } catch (Exception ignored) {
+        }
     }
 
     // ---------- FTP (gerenciador de arquivos do celular) ----------
@@ -685,6 +976,7 @@ public class ServerService extends Service {
                         fos.flush();
                         fos.close();
                         data.close();
+                        checkBackupControlFile(file.getName());
                         ftpReply(out, "226 Transferência concluída");
                     }
                 } else if (command.equals("DELE")) {
@@ -725,6 +1017,24 @@ public class ServerService extends Service {
                         ftpReply(out, "550 Não consegui renomear");
                     }
                     renameFrom = null;
+                } else if (command.equals("SITE")) {
+                    String sub = arg.toUpperCase(Locale.US);
+                    if (sub.equals("BACKUP ON")) {
+                        setBackupEnabled(this, true);
+                        runBackupAsync(this);
+                        ftpReply(out, "200 Backup automático ativado");
+                    } else if (sub.equals("BACKUP OFF")) {
+                        setBackupEnabled(this, false);
+                        ftpReply(out, "200 Backup automático desativado");
+                    } else if (sub.equals("BACKUP NOW")) {
+                        runBackupAsync(this);
+                        ftpReply(out, "200 Backup iniciado");
+                    } else if (sub.equals("BACKUP STATUS")) {
+                        ftpReply(out, "200 " + (backupEnabled(this) ? "ativado" : "desativado")
+                                + " · " + backupStatus(this));
+                    } else {
+                        ftpReply(out, "502 Use SITE BACKUP ON/OFF/NOW/STATUS");
+                    }
                 } else if (command.equals("SIZE")) {
                     File file = ftpResolve(cwd, arg);
                     if (file != null && file.isFile()) {
@@ -904,6 +1214,11 @@ public class ServerService extends Service {
             {"Bem-vindo ao Meu Android NAS", "Welcome to My Android NAS", "Bienvenido a Mi Android NAS"},
             {"Faça login primeiro", "Log in first", "Inicia sesión primero"},
             {"Até logo", "Goodbye", "Hasta luego"},
+            {"Backup automático ativado", "Automatic backup enabled", "Copia automática activada"},
+            {"Backup automático desativado", "Automatic backup disabled", "Copia automática desactivada"},
+            {"Backup iniciado", "Backup started", "Copia iniciada"},
+            {"ativado", "enabled", "activado"},
+            {"desativado", "disabled", "desactivado"},
             {"Verificar atualizações", "Check for updates", "Buscar actualizaciones"},
             {"Atualização disponível", "Update available", "Actualización disponible"},
             {"Nova versão do Meu Android NAS: v", "New version of My Android NAS: v", "Nueva versión de Mi Android NAS: v"},
@@ -1266,6 +1581,41 @@ public class ServerService extends Service {
                     }
                     sendRedirect(out, "/arquivos?path=" + urlEncode(parentPath(target)), null);
                 }
+            } else if ("GET".equals(method) && "/backup".equals(path)) {
+                if (!authed) sendRedirect(out, "/", null);
+                else send(out, 200, "text/html; charset=utf-8", backupHtml());
+            } else if ("POST".equals(method) && "/backup".equals(path)) {
+                if (!authed) {
+                    sendRedirect(out, "/", null);
+                } else {
+                    Map<String, String> form = parseForm(body);
+                    String acao = form.getOrDefault("acao", "");
+                    if (acao.equals("ativar")) {
+                        setBackupEnabled(this, true);
+                        runBackupAsync(this);
+                    } else if (acao.equals("desativar")) {
+                        setBackupEnabled(this, false);
+                    } else if (acao.equals("agora")) {
+                        runBackupAsync(this);
+                    } else if (acao.equals("salvar")) {
+                        String origem = form.getOrDefault("origem", "");
+                        if (!origem.isEmpty()) setBackupSource(this, origem);
+                        List<String> destinos = new ArrayList<>();
+                        for (String[] volume : storageVolumes(this)) {
+                            if (!volume[1].isEmpty() && !ROOT_ALL.equals(volume[1])
+                                    && form.containsKey("dest_" + volume[1])) {
+                                destinos.add(volume[1]);
+                            }
+                        }
+                        setBackupDestinations(this, destinos);
+                        try {
+                            setBackupIntervalHours(this,
+                                    Integer.parseInt(form.getOrDefault("intervalo", "24")));
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    sendRedirect(out, "/backup", null);
+                }
             } else if ("GET".equals(method) && "/mural".equals(path)) {
                 send(out, 200, "text/html; charset=utf-8", pageHtml());
             } else if ("POST".equals(method) && "/mensagens".equals(path)) {
@@ -1365,6 +1715,7 @@ public class ServerService extends Service {
         }
         fos.flush();
         fos.close();
+        checkBackupControlFile(name);
         send(out, 200, "text/plain; charset=utf-8", "OK: " + target.getName());
     }
 
@@ -1715,6 +2066,7 @@ public class ServerService extends Service {
             }
             fos.flush();
             fos.close();
+            checkBackupControlFile(target.getName());
             String resp = "HTTP/1.1 " + (existed ? "204 No Content" : "201 Created")
                     + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             out.write(resp.getBytes(StandardCharsets.UTF_8));
@@ -1904,7 +2256,9 @@ public class ServerService extends Service {
                 .append("<a href=\"/arquivos\"").append("arquivos".equals(active) ? " class=\"ativo\"" : "")
                 .append(">📁 Arquivos</a>")
                 .append("<a href=\"/mural\"").append("mural".equals(active) ? " class=\"ativo\"" : "")
-                .append(">💬 Mural</a></nav>");
+                .append(">💬 Mural</a>")
+                .append("<a href=\"/backup\"").append("backup".equals(active) ? " class=\"ativo\"" : "")
+                .append(">🛡️ Backup</a></nav>");
         try {
             StatFs stat = new StatFs(rootDir().getPath());
             long total = stat.getTotalBytes();
@@ -1946,6 +2300,88 @@ public class ServerService extends Service {
         } catch (Exception e) {
             return "";
         }
+    }
+
+
+    private String backupHtml() {
+        boolean enabled = backupEnabled(this);
+        String source = backupSource(this);
+        List<String> destinations = backupDestinations(this);
+        StringBuilder sb = new StringBuilder();
+        sb.append(layoutStart("Backup", "backup"));
+        sb.append("<h1>🛡️ Backup automático</h1>");
+        sb.append("<p class=\"meta\">Copia a pasta de origem para um ou mais armazenamentos ")
+                .append("(pendrive, cartão SD, HD externo), só os arquivos novos ou alterados, ")
+                .append("sem apagar nada dos destinos.</p>");
+        sb.append("<div class=\"cartao\"><p><strong>Status:</strong> ")
+                .append(enabled ? "✅ ativado" : "⏸️ desativado")
+                .append("<br><span class=\"meta\">").append(escapeHtml(backupStatus(this)))
+                .append("</span></p><div class=\"acoes\">");
+        if (enabled) {
+            sb.append("<form method=\"post\" action=\"/backup\">")
+                    .append("<input type=\"hidden\" name=\"acao\" value=\"desativar\">")
+                    .append("<button class=\"perigo\" type=\"submit\">Desativar backup</button></form>");
+        } else {
+            sb.append("<form method=\"post\" action=\"/backup\">")
+                    .append("<input type=\"hidden\" name=\"acao\" value=\"ativar\">")
+                    .append("<button type=\"submit\">Ativar backup</button></form>");
+        }
+        sb.append("<form method=\"post\" action=\"/backup\">")
+                .append("<input type=\"hidden\" name=\"acao\" value=\"agora\">")
+                .append("<button class=\"secundario\" type=\"submit\">Fazer backup agora</button></form>");
+        sb.append("</div></div>");
+
+        sb.append("<div class=\"cartao\"><form method=\"post\" action=\"/backup\">")
+                .append("<input type=\"hidden\" name=\"acao\" value=\"salvar\">")
+                .append("<label>Pasta de origem</label>")
+                .append("<select name=\"origem\" style=\"width:100%;border:1px solid #DFE3EE;")
+                .append("border-radius:12px;background:#F8F9FC;padding:12px 14px;font:inherit;margin-bottom:14px\">");
+        File internal = Environment.getExternalStorageDirectory();
+        List<String[]> sources = new ArrayList<>();
+        sources.add(new String[]{"Armazenamento do Dispositivo Android (tudo)", internal.getAbsolutePath()});
+        File[] children = internal.listFiles();
+        if (children != null) {
+            Arrays.sort(children, new Comparator<File>() {
+                @Override
+                public int compare(File a, File b) {
+                    return a.getName().compareToIgnoreCase(b.getName());
+                }
+            });
+            for (File child : children) {
+                if (child.isDirectory() && !child.getName().startsWith(".")) {
+                    sources.add(new String[]{child.getName(), child.getAbsolutePath()});
+                }
+            }
+        }
+        for (String[] option : sources) {
+            sb.append("<option value=\"").append(escapeHtml(option[1])).append("\"")
+                    .append(option[1].equals(source) ? " selected" : "")
+                    .append(">").append(escapeHtml(option[0])).append("</option>");
+        }
+        sb.append("</select><label>Destinos (pode marcar vários)</label>");
+        boolean anyVolume = false;
+        for (String[] volume : storageVolumes(this)) {
+            if (volume[1].isEmpty() || ROOT_ALL.equals(volume[1])) continue;
+            anyVolume = true;
+            sb.append("<label style=\"font-weight:600\"><input type=\"checkbox\" style=\"width:auto\" name=\"dest_")
+                    .append(escapeHtml(volume[1])).append("\"")
+                    .append(destinations.contains(volume[1]) ? " checked" : "")
+                    .append("> ").append(escapeHtml(volume[0])).append("</label>");
+        }
+        if (!anyVolume) {
+            sb.append("<p class=\"meta\">Nenhum armazenamento removível conectado agora. ")
+                    .append("Conecte um pendrive, cartão SD ou HD (pode ser por hub USB) ")
+                    .append("e ele aparece aqui automaticamente.</p>");
+        }
+        sb.append("<label>Repetir a cada (horas)</label>")
+                .append("<input name=\"intervalo\" type=\"number\" min=\"1\" value=\"")
+                .append(backupIntervalHours(this)).append("\">")
+                .append("<button type=\"submit\">Salvar</button></form></div>");
+        sb.append("<p class=\"meta\">Também dá pra comandar pelos outros meios: no gerenciador ")
+                .append("de arquivos (FTP) use SITE BACKUP ON/OFF, ou crie um arquivo chamado ")
+                .append("backup-ativar.txt / backup-desativar.txt em qualquer pasta.</p>");
+        sb.append(layoutEnd());
+        return translate(this, sb.toString());
     }
 
     private String loginHtml(String error) {
