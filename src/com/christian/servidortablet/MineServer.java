@@ -1,0 +1,291 @@
+package com.christian.servidortablet;
+
+import android.content.Context;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+
+// Servidor Minecraft Bedrock local (PocketMine-MP).
+// O motor (PHP p/ Android + PocketMine-MP.phar) e baixado dos repositorios
+// oficiais na primeira vez que o servidor e ligado.
+public class MineServer {
+    private static Process process;
+    private static final StringBuilder LOG = new StringBuilder();
+    public static volatile boolean starting = false;
+
+    public static File dir(Context ctx) {
+        File d = new File(ctx.getFilesDir(), "mine");
+        if (!d.exists()) d.mkdirs();
+        return d;
+    }
+
+    public static boolean isRunning() {
+        return process != null;
+    }
+
+    public static String log() {
+        synchronized (LOG) {
+            return LOG.toString();
+        }
+    }
+
+    private static void logLine(String line) {
+        synchronized (LOG) {
+            LOG.append(line).append('\n');
+            if (LOG.length() > 12000) LOG.delete(0, LOG.length() - 12000);
+        }
+    }
+
+    public static void start(final Context ctx) {
+        if (process != null || starting) return;
+        starting = true;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    File base = dir(ctx);
+                    File php = new File(base, "bin/php7/bin/php");
+                    if (!php.exists()) {
+                        logLine("Baixando o motor do servidor (so na primeira vez)...");
+                        File tar = new File(base, "php.tar.gz");
+                        download("https://github.com/pmmp/PHP-Binaries/releases/download/"
+                                + "pm5-php-8.4-latest/PHP-8.4-Android-arm64-PM5.tar.gz", tar);
+                        untarGz(tar, base);
+                        tar.delete();
+                        php.setExecutable(true, false);
+                    }
+                    File phar = new File(base, "PocketMine-MP.phar");
+                    if (!phar.exists()) {
+                        logLine("Baixando o PocketMine-MP...");
+                        download("https://github.com/pmmp/PocketMine-MP/releases/latest/download/"
+                                + "PocketMine-MP.phar", phar);
+                    }
+                    writeConfigs(base);
+                    logLine("Ligando o servidor Bedrock na porta 19132...");
+                    ProcessBuilder pb = new ProcessBuilder(
+                            php.getAbsolutePath(), phar.getAbsolutePath(), "--no-wizard");
+                    pb.directory(base);
+                    pb.redirectErrorStream(true);
+                    process = pb.start();
+                    BufferedReader reader = new BufferedReader(
+                            new InputStreamReader(process.getInputStream()));
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        logLine(line);
+                    }
+                    logLine("Servidor desligado.");
+                } catch (Exception e) {
+                    logLine("Erro: " + e.getMessage());
+                } finally {
+                    process = null;
+                    starting = false;
+                }
+            }
+        }).start();
+    }
+
+    public static void stop() {
+        if (process != null) {
+            try {
+                OutputStream out = process.getOutputStream();
+                out.write("stop\n".getBytes());
+                out.flush();
+            } catch (Exception ignored) {
+            }
+            final Process p = process;
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Thread.sleep(8000);
+                    } catch (Exception ignored) {
+                    }
+                    try {
+                        p.destroy();
+                    } catch (Exception ignored) {
+                    }
+                }
+            }).start();
+        }
+    }
+
+    private static void writeConfigs(File base) throws Exception {
+        File props = new File(base, "server.properties");
+        if (!props.exists()) {
+            FileOutputStream out = new FileOutputStream(props);
+            out.write(("motd=Meu Android Mine\n"
+                    + "server-port=19132\n"
+                    + "server-portv6=19133\n"
+                    + "gamemode=survival\n"
+                    + "difficulty=normal\n"
+                    + "max-players=10\n"
+                    + "online-mode=false\n"
+                    + "white-list=false\n"
+                    + "level-name=world\n"
+                    + "view-distance=6\n").getBytes());
+            out.close();
+        }
+        File yml = new File(base, "pocketmine.yml");
+        if (!yml.exists()) {
+            FileOutputStream out = new FileOutputStream(yml);
+            out.write("settings:\n  language: por\n".getBytes());
+            out.close();
+        }
+        new File(base, "plugins").mkdirs();
+        new File(base, "worlds").mkdirs();
+        new File(base, "resource_packs").mkdirs();
+    }
+
+    // Importa um mundo .mcworld/.zip para worlds/<nome>
+    public static void importWorld(final Context ctx, final InputStream input, final String name) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    File dest = new File(dir(ctx), "worlds/" + name);
+                    dest.mkdirs();
+                    ZipInputStream zip = new ZipInputStream(input);
+                    ZipEntry entry;
+                    byte[] buf = new byte[8192];
+                    int count = 0;
+                    while ((entry = zip.getNextEntry()) != null) {
+                        String path = entry.getName();
+                        // Remove a pasta raiz se o zip tiver uma unica pasta
+                        int slash = path.indexOf('/');
+                        File out = new File(dest, path);
+                        String destPath = dest.getCanonicalPath();
+                        if (!out.getCanonicalPath().startsWith(destPath)) continue;
+                        if (entry.isDirectory()) {
+                            out.mkdirs();
+                        } else {
+                            out.getParentFile().mkdirs();
+                            FileOutputStream fos = new FileOutputStream(out);
+                            int n;
+                            while ((n = zip.read(buf)) > 0) fos.write(buf, 0, n);
+                            fos.close();
+                            count++;
+                        }
+                    }
+                    zip.close();
+                    // Se veio dentro de uma subpasta, sobe o conteudo
+                    File[] kids = dest.listFiles();
+                    if (kids != null && kids.length == 1 && kids[0].isDirectory()
+                            && !new File(dest, "level.dat").exists()) {
+                        File inner = kids[0];
+                        File[] innerKids = inner.listFiles();
+                        if (innerKids != null) {
+                            for (File k : innerKids) k.renameTo(new File(dest, k.getName()));
+                        }
+                        inner.delete();
+                    }
+                    // Aponta o servidor para o mundo importado
+                    File props = new File(dir(ctx), "server.properties");
+                    writeConfigs(dir(ctx));
+                    String text = readFile(props);
+                    text = text.replaceAll("(?m)^level-name=.*$", "level-name=" + name);
+                    FileOutputStream fos = new FileOutputStream(props);
+                    fos.write(text.getBytes());
+                    fos.close();
+                    logLine("Mundo importado: " + name + " (" + count + " arquivos). "
+                            + "Reinicie o servidor para entrar nele.");
+                } catch (Exception e) {
+                    logLine("Erro ao importar mundo: " + e.getMessage());
+                }
+            }
+        }).start();
+    }
+
+    private static String readFile(File f) throws Exception {
+        StringBuilder sb = new StringBuilder();
+        BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(f)));
+        String line;
+        while ((line = r.readLine()) != null) sb.append(line).append('\n');
+        r.close();
+        return sb.toString();
+    }
+
+    private static void download(String url, File dest) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+        conn.setInstanceFollowRedirects(true);
+        conn.setConnectTimeout(15000);
+        conn.setReadTimeout(60000);
+        conn.setRequestProperty("User-Agent", "MeuAndroidNAS");
+        InputStream in = conn.getInputStream();
+        FileOutputStream out = new FileOutputStream(dest);
+        byte[] buf = new byte[16384];
+        int n;
+        long total = 0;
+        while ((n = in.read(buf)) > 0) {
+            out.write(buf, 0, n);
+            total += n;
+        }
+        out.close();
+        in.close();
+        conn.disconnect();
+        logLine("Download concluido (" + (total / 1048576) + " MB).");
+    }
+
+    private static void untarGz(File tar, File dest) throws Exception {
+        InputStream in = new GZIPInputStream(new FileInputStream(tar));
+        byte[] header = new byte[512];
+        while (readFully(in, header)) {
+            String name = new String(header, 0, 100).trim();
+            if (name.isEmpty()) break;
+            String sizeStr = new String(header, 124, 12).trim();
+            long size = sizeStr.isEmpty() ? 0 : Long.parseLong(sizeStr, 8);
+            char type = (char) header[156];
+            File out = new File(dest, name);
+            if (type == '5' || name.endsWith("/")) {
+                out.mkdirs();
+            } else if (type == '0' || type == 0) {
+                out.getParentFile().mkdirs();
+                FileOutputStream fos = new FileOutputStream(out);
+                long remaining = size;
+                byte[] buf = new byte[16384];
+                while (remaining > 0) {
+                    int n = in.read(buf, 0, (int) Math.min(buf.length, remaining));
+                    if (n < 0) break;
+                    fos.write(buf, 0, n);
+                    remaining -= n;
+                }
+                fos.close();
+                if (name.endsWith("/php")) out.setExecutable(true, false);
+            } else {
+                skipFully(in, size);
+            }
+            long pad = (512 - (size % 512)) % 512;
+            if (type == '0' || type == 0 || type == '5') skipFully(in, pad);
+        }
+        in.close();
+    }
+
+    private static boolean readFully(InputStream in, byte[] buf) throws Exception {
+        int off = 0;
+        while (off < buf.length) {
+            int n = in.read(buf, off, buf.length - off);
+            if (n < 0) return off > 0;
+            off += n;
+        }
+        return true;
+    }
+
+    private static void skipFully(InputStream in, long count) throws Exception {
+        long remaining = count;
+        byte[] buf = new byte[8192];
+        while (remaining > 0) {
+            int n = in.read(buf, 0, (int) Math.min(buf.length, remaining));
+            if (n < 0) break;
+            remaining -= n;
+        }
+    }
+}
