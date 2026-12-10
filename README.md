@@ -1,4 +1,4 @@
-# Meu Android NAS 🤖
+# Meu Android NAS 
 
 Transforme um Dispositivo Android em um NAS na sua rede Wi-Fi.
 
