@@ -161,7 +161,7 @@ public class MainActivity extends Activity {
         clockRow.setGravity(Gravity.CENTER_VERTICAL);
         clockView = text("--:--:--", 30, DARK, true);
         batteryView = text("--%", 19, DARK, true);
-        batteryView.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_battery, 0, 0, 0);
+        batteryView.setCompoundDrawablesWithIntrinsicBounds(0, 0, R.drawable.ic_battery, 0);
         batteryView.setCompoundDrawablePadding(dp(6));
         batteryView.setGravity(Gravity.END);
         clockRow.addView(clockView, new LinearLayout.LayoutParams(
