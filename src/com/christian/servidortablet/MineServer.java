@@ -1,6 +1,8 @@
 package com.christian.servidortablet;
 
 import android.content.Context;
+import android.net.wifi.WifiManager;
+import android.os.PowerManager;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -63,7 +65,23 @@ public class MineServer {
                                 + "(precisa ser Android 64 bits).");
                         return;
                     }
+                    // Reparo v6.34: cache do phar corrompido causava
+                    // "Class ... not found" e crash. Limpa cache e baixa
+                    // um phar novo uma vez.
+                    File repair = new File(base, ".repair-634");
+                    if (!repair.exists()) {
+                        deleteRec(new File(base, "cache"));
+                        File oldPhar = new File(base, "PocketMine-MP.phar");
+                        if (oldPhar.exists()) oldPhar.delete();
+                        File authMarker = new File(base, ".auth-local");
+                        if (authMarker.exists()) authMarker.delete();
+                        repair.createNewFile();
+                        logLine("Reparando o motor do servidor (cache limpo)...");
+                    }
+                    deleteRec(new File(base, "cache"));
+                    acquireLocks(ctx);
                     File phar = new File(base, "PocketMine-MP.phar");
+                    if (phar.exists() && phar.length() < 1000000) phar.delete();
                     File marker = new File(base, ".motor-2670");
                     if (!marker.exists()) {
                         if (phar.exists()) phar.delete();
@@ -191,6 +209,36 @@ public class MineServer {
         }
     }
 
+    private static PowerManager.WakeLock wakeLock;
+    private static WifiManager.WifiLock wifiLock;
+    private static void acquireLocks(Context ctx) {
+        try {
+            if (wakeLock == null) {
+                PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MeuAndroidNAS:Mine");
+                wakeLock.setReferenceCounted(false);
+            }
+            if (!wakeLock.isHeld()) wakeLock.acquire();
+            if (wifiLock == null) {
+                WifiManager wm = (WifiManager) ctx.getApplicationContext()
+                        .getSystemService(Context.WIFI_SERVICE);
+                wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "MeuAndroidNAS:Mine");
+                wifiLock.setReferenceCounted(false);
+            }
+            if (!wifiLock.isHeld()) wifiLock.acquire();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static void deleteRec(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) {
+            File[] kids = f.listFiles();
+            if (kids != null) for (File k : kids) deleteRec(k);
+        }
+        f.delete();
+    }
+
     public static void stop() {
         if (process != null) {
             try {
@@ -230,12 +278,14 @@ public class MineServer {
                     + "xbox-auth=false\n"
                     + "white-list=false\n"
                     + "level-name=world\n"
-                    + "view-distance=6\n").getBytes());
+                    + "view-distance=4\n").getBytes());
             out.close();
         }
         String propsText = readFile(props);
         propsText = propsText.replaceAll("(?m)^xbox-auth=.*$", "xbox-auth=false");
         if (!propsText.contains("xbox-auth=")) propsText += "xbox-auth=false\n";
+        propsText = propsText.replaceAll("(?m)^view-distance=.*$", "view-distance=4");
+        if (!propsText.contains("view-distance=")) propsText += "view-distance=4\n";
         propsText = propsText.replaceAll("(?m)^enable-query=.*$", "enable-query=false");
         if (!propsText.contains("enable-query=")) propsText += "enable-query=false\n";
         String bindIp = ServerService.localAddress();
@@ -257,7 +307,11 @@ public class MineServer {
                 + "    ice-udp-mux: true\n"
                 + "    port-range: [19134, 19134]\n"
                 + "    mtu: 1000\n"
-                + "debug:\n  level: 2\n").getBytes());
+                + "settings:\n  async-workers: 2\n"
+                + "network:\n  async-compression: true\n  compression-level: 3\n"
+                + "chunk-sending:\n  per-tick: 2\n  spawn-radius: 2\n"
+                + "chunk-ticking:\n  per-tick: 20\n  tick-radius: 2\n"
+                + "debug:\n  level: 1\n").getBytes());
         out.close();
         new File(base, "plugins").mkdirs();
         new File(base, "worlds").mkdirs();
