@@ -115,6 +115,11 @@ public class ServerService extends Service {
         pin(this);
         sessionToken();
         startForeground(NOTIFICATION_ID, buildNotification());
+        if (intent != null && intent.getBooleanExtra("backup_only", false)) {
+            backupOnlyRunning = true;
+            startBackupScheduler();
+            return START_STICKY;
+        }
         if (!running) {
             startServer();
         }
@@ -213,6 +218,8 @@ public class ServerService extends Service {
 
     private synchronized void stopServer() {
         running = false;
+        backupOnlyRunning = false;
+        schedulerStarted = false;
         stopFtp();
         if (storageReceiver != null) {
             try {
@@ -597,17 +604,19 @@ public class ServerService extends Service {
     }
 
     private void startBackupScheduler() {
+        if (schedulerStarted) return;
+        schedulerStarted = true;
         knownVolumes = currentVolumePaths();
         Thread thread = new Thread(new Runnable() {
             @Override
             public void run() {
-                while (running) {
+                while (running || backupOnlyRunning) {
                     try {
                         Thread.sleep(15000);
                     } catch (InterruptedException e) {
                         return;
                     }
-                    if (!running) return;
+                    if (!running && !backupOnlyRunning) return;
                     // Hub USB / pendrive novo conectado?
                     java.util.Set<String> now = currentVolumePaths();
                     if (knownVolumes != null) {
@@ -621,6 +630,16 @@ public class ServerService extends Service {
                         }
                     }
                     knownVolumes = now;
+                    // Backup cliente agendado venceu?
+                    if (clientBackupEnabled(ServerService.this) && !clientBackupRunning) {
+                        long lastClient = nasPrefs(ServerService.this)
+                                .getLong("cliente_ultimo_ms", 0);
+                        long dueClient = lastClient
+                                + clientIntervalHours(ServerService.this) * 3600000L;
+                        if (System.currentTimeMillis() >= dueClient) {
+                            runClientBackupAsync(ServerService.this);
+                        }
+                    }
                     // Backup agendado venceu?
                     if (backupEnabled(ServerService.this) && !backupRunning) {
                         long last = nasPrefs(ServerService.this).getLong("backup_ultimo_ms", 0);
@@ -699,6 +718,178 @@ public class ServerService extends Service {
                     .build());
         } catch (Exception ignored) {
         }
+    }
+
+
+    // ---------- Backup cliente: este Dispositivo -> outro NAS servidor ----------
+    public static volatile boolean clientBackupRunning = false;
+    public static volatile boolean backupOnlyRunning = false;
+    private static boolean schedulerStarted = false;
+
+    public static boolean clientBackupEnabled(Context c) {
+        return nasPrefs(c).getBoolean("cliente_backup_ativo", false);
+    }
+    public static void setClientBackupEnabled(Context c, boolean v) {
+        nasPrefs(c).edit().putBoolean("cliente_backup_ativo", v).apply();
+    }
+    public static String clientServer(Context c) {
+        String v = nasPrefs(c).getString("cliente_servidor", "");
+        return v == null ? "" : v;
+    }
+    public static String clientPassword(Context c) {
+        String v = nasPrefs(c).getString("cliente_senha", "");
+        return v == null ? "" : v;
+    }
+    public static String clientDeviceName(Context c) {
+        String v = nasPrefs(c).getString("cliente_nome", "Meu Dispositivo");
+        return v == null || v.isEmpty() ? "Meu Dispositivo" : v;
+    }
+    public static String clientSource(Context c) {
+        String v = nasPrefs(c).getString("cliente_origem", "");
+        if (v == null || v.isEmpty()) {
+            File dcim = new File(Environment.getExternalStorageDirectory(), "DCIM");
+            return dcim.isDirectory() ? dcim.getAbsolutePath()
+                    : Environment.getExternalStorageDirectory().getAbsolutePath();
+        }
+        return v;
+    }
+    public static int clientIntervalHours(Context c) {
+        return Math.max(1, nasPrefs(c).getInt("cliente_intervalo_h", 24));
+    }
+    public static void saveClientConfig(Context c, String server, String password,
+                                        String name, String source, int intervalHours) {
+        nasPrefs(c).edit()
+                .putString("cliente_servidor", server.trim())
+                .putString("cliente_senha", password)
+                .putString("cliente_nome", name.trim().isEmpty() ? "Meu Dispositivo" : name.trim())
+                .putString("cliente_origem", source)
+                .putInt("cliente_intervalo_h", Math.max(1, intervalHours))
+                .apply();
+    }
+    public static String clientBackupStatus(Context c) {
+        if (clientBackupRunning) return "Backup em andamento…";
+        String last = nasPrefs(c).getString("cliente_ultimo", "");
+        return last == null || last.isEmpty() ? "Nenhum backup feito ainda" : last;
+    }
+
+    public static void runClientBackupAsync(final Context context) {
+        if (clientBackupRunning) return;
+        clientBackupRunning = true;
+        final Context app = context.getApplicationContext();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                long[] totals = new long[3]; // enviados, pulados, bytes
+                String error = "";
+                try {
+                    String host = clientServer(app).replace("http://", "").replace("/", "").trim();
+                    if (host.isEmpty()) throw new IOException("endereço do servidor vazio");
+                    if (!host.contains(":")) host = host + ":" + PORT;
+                    String base = "http://" + host;
+                    String cookie = clientLogin(base, clientPassword(app));
+                    if (cookie == null) throw new IOException("senha de acesso recusada pelo servidor");
+                    File source = new File(clientSource(app));
+                    if (!source.isDirectory()) throw new IOException("pasta de origem não encontrada");
+                    clientUploadTree(base, cookie, clientDeviceName(app), source,
+                            source.getName(), totals);
+                    clientPost(base + "/backup-concluido", cookie, null, 0);
+                } catch (Exception e) {
+                    error = e.getMessage() == null ? "erro" : e.getMessage();
+                }
+                String when = new SimpleDateFormat("dd/MM HH:mm", Locale.US).format(new Date());
+                String status = error.isEmpty()
+                        ? "Último backup: " + when + " · " + totals[0] + " enviados ("
+                                + formatSizeStatic(totals[2]) + "), " + totals[1] + " já estavam lá"
+                        : "Último backup falhou (" + when + "): " + error;
+                nasPrefs(app).edit()
+                        .putString("cliente_ultimo", status)
+                        .putLong("cliente_ultimo_ms", System.currentTimeMillis())
+                        .apply();
+                clientBackupRunning = false;
+            }
+        }, "meu-android-nas-backup-cliente").start();
+    }
+
+    private static String clientLogin(String base, String password) throws IOException {
+        java.net.HttpURLConnection conn = (java.net.HttpURLConnection)
+                new java.net.URL(base + "/login").openConnection();
+        conn.setRequestMethod("POST");
+        conn.setInstanceFollowRedirects(false);
+        conn.setConnectTimeout(10000);
+        conn.setReadTimeout(10000);
+        conn.setDoOutput(true);
+        byte[] body = ("pin=" + URLEncoder.encode(password, "UTF-8"))
+                .getBytes(StandardCharsets.UTF_8);
+        conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+        conn.setFixedLengthStreamingMode(body.length);
+        OutputStream out = conn.getOutputStream();
+        out.write(body);
+        out.flush();
+        out.close();
+        conn.getResponseCode();
+        String cookie = conn.getHeaderField("Set-Cookie");
+        conn.disconnect();
+        if (cookie == null || !cookie.contains("sessao=")) return null;
+        return cookie.split(";")[0];
+    }
+
+    private static void clientUploadTree(String base, String cookie, String device,
+                                         File file, String relative, long[] totals)
+            throws IOException {
+        if (file.isDirectory()) {
+            if (file.getName().equals("Backup-Recebido")
+                    || file.getName().equals("Backup-MeuAndroidNAS")) return;
+            File[] children = file.listFiles();
+            if (children == null) return;
+            for (File child : children) {
+                clientUploadTree(base, cookie, device, child,
+                        relative + "/" + child.getName(), totals);
+            }
+            return;
+        }
+        String query = "dispositivo=" + URLEncoder.encode(device, "UTF-8")
+                + "&caminho=" + URLEncoder.encode(relative, "UTF-8");
+        java.net.HttpURLConnection check = (java.net.HttpURLConnection)
+                new java.net.URL(base + "/backup-existe?" + query + "&tamanho=" + file.length())
+                        .openConnection();
+        check.setConnectTimeout(10000);
+        check.setReadTimeout(10000);
+        check.setRequestProperty("Cookie", cookie);
+        int code = check.getResponseCode();
+        check.disconnect();
+        if (code == 200) {
+            totals[1]++;
+            return;
+        }
+        clientPost(base + "/backup-receber?" + query + "&modificado=" + file.lastModified(),
+                cookie, file, file.length());
+        totals[0]++;
+        totals[2] += file.length();
+    }
+
+    private static void clientPost(String url, String cookie, File file, long length)
+            throws IOException {
+        java.net.HttpURLConnection conn = (java.net.HttpURLConnection)
+                new java.net.URL(url).openConnection();
+        conn.setRequestMethod("POST");
+        conn.setConnectTimeout(10000);
+        conn.setReadTimeout(120000);
+        conn.setDoOutput(true);
+        conn.setRequestProperty("Cookie", cookie);
+        conn.setFixedLengthStreamingMode(length);
+        OutputStream out = conn.getOutputStream();
+        if (file != null) {
+            FileInputStream in = new FileInputStream(file);
+            byte[] buffer = new byte[65536];
+            int n;
+            while ((n = in.read(buffer)) >= 0) out.write(buffer, 0, n);
+            in.close();
+        }
+        out.flush();
+        out.close();
+        int code = conn.getResponseCode();
+        conn.disconnect();
+        if (code < 200 || code >= 300) throw new IOException("servidor respondeu " + code);
     }
 
     // ---------- FTP (gerenciador de arquivos do celular) ----------
