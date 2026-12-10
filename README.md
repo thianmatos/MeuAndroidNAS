@@ -1,8 +1,21 @@
-# Meu Android NAS 
+# Meu Android NAS + Meu Android Mine ⛏️
 
-Transforme um Dispositivo Android em um NAS na sua rede Wi-Fi.
+![Meu Android Mine](docs/logo-mine.png)
+
+**Transforme um celular Android antigo em um NAS e em um servidor local de Minecraft Bedrock na sua rede Wi-Fi.**
+*Turn an old Android phone into a NAS and a local Minecraft Bedrock server on your Wi-Fi.*
+
+[![Baixar APK](https://img.shields.io/github/v/release/thianmatos/MeuAndroidNAS?label=Baixar%20APK)](https://github.com/thianmatos/MeuAndroidNAS/releases/latest)
 
 **By @thianmatos**
+
+## ⛏️ Servidor local de Minecraft Bedrock (novo!)
+
+1. Instale o APK no celular que vai ser o servidor (Android 64 bits).
+2. Abra as configurações (engrenagem) e toque em **Mine?**.
+3. Toque em **Ligar servidor Mine** (na primeira vez ele baixa o motor).
+4. No Minecraft, logado numa conta Microsoft/Xbox: **Servidores → Adicionar servidor**, endereço mostrado no app, porta **19132**.
+5. Para voltar ao NAS: configurações → **NAS?**. Também importa mundos `.mcworld`.
 
 ## O que ele faz
 
