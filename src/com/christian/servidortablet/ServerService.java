@@ -904,6 +904,14 @@ public class ServerService extends Service {
             {"Bem-vindo ao Meu Android NAS", "Welcome to My Android NAS", "Bienvenido a Mi Android NAS"},
             {"Faça login primeiro", "Log in first", "Inicia sesión primero"},
             {"Até logo", "Goodbye", "Hasta luego"},
+            {"Verificar atualizações", "Check for updates", "Buscar actualizaciones"},
+            {"Atualização disponível", "Update available", "Actualización disponible"},
+            {"Nova versão do Meu Android NAS: v", "New version of My Android NAS: v", "Nueva versión de Mi Android NAS: v"},
+            {"Você está na v", "You are on v", "Estás en la v"},
+            {"Baixe e instale por cima; seus dados e configurações ficam.", "Download and install over it; your data and settings stay.", "Descarga e instala encima; tus datos y ajustes se quedan."},
+            {"Depois", "Later", "Después"},
+            {"Você já está na versão mais recente", "You are already on the latest version", "Ya estás en la versión más reciente"},
+            {"Não consegui verificar atualizações agora", "Could not check for updates right now", "No pude buscar actualizaciones ahora"},
     };
 
     public static String translate(Context context, String text) {
