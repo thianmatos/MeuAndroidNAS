@@ -152,7 +152,15 @@ public class MineServer {
                     while ((line = reader.readLine()) != null) {
                         logLine(line);
                         trackPlayer(line);
-                        if (line.contains("Done (")) starting = false;
+                        if (line.contains("Done (")) {
+                            starting = false;
+                            try {
+                                OutputStream stdin = process.getOutputStream();
+                                stdin.write("difficulty normal\n".getBytes());
+                                stdin.flush();
+                            } catch (Exception ignored) {
+                            }
+                        }
                     }
                     logLine("Servidor desligado.");
                 } catch (Exception e) {
@@ -352,7 +360,7 @@ public class MineServer {
                     + "server-port=19132\n"
                     + "server-portv6=19133\n"
                     + "gamemode=survival\n"
-                    + "difficulty=normal\n"
+                    + "difficulty=2\n"
                     + "max-players=10\n"
                     + "online-mode=false\n"
                     + "xbox-auth=false\n"
@@ -364,6 +372,9 @@ public class MineServer {
         String propsText = readFile(props);
         propsText = propsText.replaceAll("(?m)^xbox-auth=.*$", "xbox-auth=false");
         if (!propsText.contains("xbox-auth=")) propsText += "xbox-auth=false\n";
+        // PocketMine espera numero: 0 pacifico, 1 facil, 2 normal, 3 dificil
+        propsText = propsText.replaceAll("(?m)^difficulty=.*$", "difficulty=2");
+        if (!propsText.contains("difficulty=")) propsText += "difficulty=2\n";
         propsText = propsText.replaceAll("(?m)^view-distance=.*$", "view-distance=4");
         if (!propsText.contains("view-distance=")) propsText += "view-distance=4\n";
         propsText = propsText.replaceAll("(?m)^enable-query=.*$", "enable-query=false");
