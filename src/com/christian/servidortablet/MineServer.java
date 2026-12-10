@@ -54,15 +54,11 @@ public class MineServer {
             public void run() {
                 try {
                     File base = dir(ctx);
-                    File php = new File(base, "bin/php7/bin/php");
+                    File php = new File(ctx.getApplicationInfo().nativeLibraryDir, "libphp.so");
                     if (!php.exists()) {
-                        logLine("Baixando o motor do servidor (so na primeira vez)...");
-                        File tar = new File(base, "php.tar.gz");
-                        download("https://github.com/pmmp/PHP-Binaries/releases/download/"
-                                + "pm5-php-8.4-latest/PHP-8.4-Android-arm64-PM5.tar.gz", tar);
-                        untarGz(tar, base);
-                        tar.delete();
-                        php.setExecutable(true, false);
+                        logLine("Erro: motor do servidor nao encontrado neste aparelho "
+                                + "(precisa ser Android 64 bits).");
+                        return;
                     }
                     File phar = new File(base, "PocketMine-MP.phar");
                     if (!phar.exists()) {
