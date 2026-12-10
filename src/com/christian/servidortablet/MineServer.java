@@ -136,6 +136,7 @@ public class MineServer {
                     }
                     writeConfigs(base);
                     prepareAuthKeys(base, php, phar);
+                    enableLocatorBar(base, php);
                     logLine("Ligando o servidor Bedrock na porta 19132...");
                     ProcessBuilder pb = new ProcessBuilder(
                             php.getAbsolutePath(),
@@ -283,6 +284,39 @@ public class MineServer {
             if (kids != null) for (File k : kids) deleteRec(k);
         }
         f.delete();
+    }
+
+    // O PocketMine desliga a barra localizadora no codigo
+    // ("locatorbar" => false). Ligamos no phar uma vez.
+    private static void enableLocatorBar(File base, File php) {
+        try {
+            File marker = new File(base, ".locatorbar-on");
+            if (marker.exists()) return;
+            File patch = new File(base, "patch-locator.php");
+            FileOutputStream out = new FileOutputStream(patch);
+            out.write(("<?php\n"
+                    + "$phar = new Phar('PocketMine-MP.phar');\n"
+                    + "$path = 'src/network/mcpe/handler/PreSpawnPacketHandler.php';\n"
+                    + "$code = file_get_contents('phar://' . __DIR__ . '/PocketMine-MP.phar/' . $path);\n"
+                    + "$code = str_replace('\"locatorbar\" => new BoolGameRule(false, false)',"
+                    + " '\"locatorbar\" => new BoolGameRule(false, true)', $code);\n"
+                    + "$phar[$path] = $code;\n"
+                    + "echo \"barra localizadora ativada\\n\";\n").getBytes());
+            out.close();
+            ProcessBuilder pb = new ProcessBuilder(php.getAbsolutePath(),
+                    "-d", "phar.readonly=0", patch.getAbsolutePath());
+            pb.directory(base);
+            pb.redirectErrorStream(true);
+            Process pr = pb.start();
+            BufferedReader r = new BufferedReader(new InputStreamReader(pr.getInputStream()));
+            String line;
+            while ((line = r.readLine()) != null) logLine(line);
+            pr.waitFor();
+            deleteRec(new File(base, "cache"));
+            marker.createNewFile();
+        } catch (Exception e) {
+            logLine("Ativar barra localizadora falhou: " + e.getMessage());
+        }
     }
 
     public static void stop() {
