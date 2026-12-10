@@ -1,0 +1,2352 @@
+package com.christian.servidortablet;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.net.wifi.WifiManager;
+import android.os.Build;
+import android.os.Environment;
+import android.os.IBinder;
+import android.os.PowerManager;
+import android.os.StatFs;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.URLDecoder;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.Date;
+import java.util.Enumeration;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Random;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+
+public class ServerService extends Service {
+    public static final int PORT = 8080;
+    public static volatile boolean running = false;
+    public static volatile String lastError = "";
+
+    private static final String CHANNEL_ID = "servidor_tablet";
+    private static final int NOTIFICATION_ID = 8080;
+    private static final String PREFS = "mural";
+    private static final String KEY_MESSAGES = "mensagens";
+    private static final String NAS_PREFS = "nas";
+
+    private ServerSocket serverSocket;
+    private ExecutorService clients;
+    private PowerManager.WakeLock wakeLock;
+    private WifiManager.WifiLock wifiLock;
+
+    // ---------- PIN / sessão ----------
+    public static String pin(Context context) {
+        SharedPreferences prefs = context.getSharedPreferences(NAS_PREFS, Context.MODE_PRIVATE);
+        String pin = prefs.getString("pin", "");
+        if (pin == null || pin.isEmpty()) {
+            pin = String.format(Locale.US, "%04d", new Random().nextInt(10000));
+            prefs.edit().putString("pin", pin).apply();
+        }
+        return pin;
+    }
+
+    private String sessionToken() {
+        SharedPreferences prefs = getSharedPreferences(NAS_PREFS, Context.MODE_PRIVATE);
+        String token = prefs.getString("token", "");
+        if (token == null || token.isEmpty()) {
+            token = UUID.randomUUID().toString();
+            prefs.edit().putString("token", token).apply();
+        }
+        return token;
+    }
+
+    public static boolean hasFileAccess(Context context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return Environment.isExternalStorageManager();
+        }
+        return context.checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private File rootDir() {
+        return rootDirFor(this);
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        pin(this);
+        sessionToken();
+        startForeground(NOTIFICATION_ID, buildNotification());
+        if (!running) {
+            startServer();
+        }
+        return START_STICKY;
+    }
+
+    @Override
+    public void onDestroy() {
+        stopServer();
+        super.onDestroy();
+    }
+
+    private Notification buildNotification() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager != null && manager.getNotificationChannel(CHANNEL_ID) == null) {
+                NotificationChannel channel = new NotificationChannel(
+                        CHANNEL_ID, "Meu Android NAS", NotificationManager.IMPORTANCE_LOW);
+                channel.setDescription("Mantém o Meu Android NAS no ar");
+                manager.createNotificationChannel(channel);
+            }
+        }
+        Intent open = new Intent(this, MainActivity.class);
+        int pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            pendingFlags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        PendingIntent pending = PendingIntent.getActivity(this, 0, open, pendingFlags);
+
+        Notification.Builder builder;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            builder = new Notification.Builder(this, CHANNEL_ID);
+        } else {
+            builder = new Notification.Builder(this);
+        }
+        String address = localAddress();
+        return builder
+                .setContentTitle("Meu Android NAS ligado")
+                .setContentText(address.isEmpty() ? "Porta " + PORT : "http://" + address + ":" + PORT)
+                .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+                .setContentIntent(pending)
+                .setOngoing(true)
+                .build();
+    }
+
+    private synchronized void startServer() {
+        lastError = "";
+        try {
+            PowerManager power = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (power != null) {
+                wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ServidorTablet::cpu");
+                wakeLock.setReferenceCounted(false);
+                wakeLock.acquire();
+            }
+            WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wifi != null) {
+                wifiLock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "ServidorTablet::wifi");
+                wifiLock.setReferenceCounted(false);
+                wifiLock.acquire();
+            }
+
+            serverSocket = new ServerSocket(PORT);
+            serverSocket.setReuseAddress(true);
+            clients = Executors.newCachedThreadPool();
+            running = true;
+
+            Thread acceptThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    while (running && serverSocket != null && !serverSocket.isClosed()) {
+                        try {
+                            final Socket socket = serverSocket.accept();
+                            clients.execute(new Runnable() {
+                                @Override
+                                public void run() {
+                                    handleClient(socket);
+                                }
+                            });
+                        } catch (IOException e) {
+                            if (running) {
+                                lastError = "Erro ao aceitar conexão: " + e.getMessage();
+                            }
+                        }
+                    }
+                }
+            }, "servidor-tablet-accept");
+            acceptThread.start();
+            startFtp();
+        } catch (Exception e) {
+            running = false;
+            lastError = "Não consegui abrir a porta " + PORT + ": " + e.getMessage();
+            stopSelf();
+        }
+    }
+
+    private synchronized void stopServer() {
+        running = false;
+        stopFtp();
+        try {
+            if (serverSocket != null) serverSocket.close();
+        } catch (IOException ignored) {
+        }
+        serverSocket = null;
+        if (clients != null) clients.shutdownNow();
+        clients = null;
+        if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        wakeLock = null;
+        if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+        wifiLock = null;
+    }
+
+    public static String localAddress() {
+        String fallback = "";
+        try {
+            Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
+            while (interfaces.hasMoreElements()) {
+                NetworkInterface ni = interfaces.nextElement();
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                Enumeration<InetAddress> addresses = ni.getInetAddresses();
+                while (addresses.hasMoreElements()) {
+                    InetAddress address = addresses.nextElement();
+                    if (address instanceof Inet4Address && !address.isLoopbackAddress()) {
+                        String ip = address.getHostAddress();
+                        String name = ni.getName().toLowerCase(Locale.US);
+                        if (name.startsWith("wlan") || name.startsWith("eth")) {
+                            return ip;
+                        }
+                        if (fallback.isEmpty()) fallback = ip;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return fallback;
+    }
+
+    // ---------- Armazenamento selecionado ----------
+    public static final String ROOT_ALL = "ALL";
+
+    public static String selectedRoot(Context context) {
+        String value = context.getSharedPreferences(NAS_PREFS, Context.MODE_PRIVATE)
+                .getString("root_path", "");
+        return value == null ? "" : value;
+    }
+
+    public static void setSelectedRoot(Context context, String path) {
+        context.getSharedPreferences(NAS_PREFS, Context.MODE_PRIVATE)
+                .edit().putString("root_path", path).apply();
+    }
+
+    public static File rootDirFor(Context context) {
+        String selected = selectedRoot(context);
+        if (ROOT_ALL.equals(selected)) {
+            File storage = new File("/storage");
+            if (storage.isDirectory()) return storage;
+            return Environment.getExternalStorageDirectory();
+        }
+        if (!selected.isEmpty()) {
+            File dir = new File(selected);
+            if (dir.isDirectory()) return dir;
+        }
+        return Environment.getExternalStorageDirectory();
+    }
+
+    public static String selectedRootLabel(Context context) {
+        String selected = selectedRoot(context);
+        for (String[] volume : storageVolumes(context)) {
+            if (volume[1].equals(selected)) return volume[0];
+        }
+        return "Armazenamento do Dispositivo Android";
+    }
+
+    // Lista {rótulo, caminho}; caminho "" = interno, "ALL" = todos
+    public static List<String[]> storageVolumes(Context context) {
+        List<String[]> volumes = new ArrayList<>();
+        volumes.add(new String[]{"Armazenamento do Dispositivo Android", ""});
+        java.util.LinkedHashSet<String> seen = new java.util.LinkedHashSet<>();
+        seen.add(Environment.getExternalStorageDirectory().getAbsolutePath());
+
+        if (Build.VERSION.SDK_INT >= 24) {
+            try {
+                android.os.storage.StorageManager manager = (android.os.storage.StorageManager)
+                        context.getSystemService(Context.STORAGE_SERVICE);
+                if (manager != null) {
+                    for (android.os.storage.StorageVolume volume : manager.getStorageVolumes()) {
+                        File dir = null;
+                        if (Build.VERSION.SDK_INT >= 30) {
+                            dir = volume.getDirectory();
+                        }
+                        if (dir == null) {
+                            // Android antigo: tenta pelo caminho conhecido em /storage
+                            String uuid = volume.getUuid();
+                            if (uuid != null) dir = new File("/storage/" + uuid);
+                        }
+                        if (dir == null || !dir.isDirectory()) continue;
+                        String path = dir.getAbsolutePath();
+                        if (!seen.add(path)) continue;
+                        String label = volume.getDescription(context);
+                        if (label == null || label.isEmpty()) {
+                            label = volume.isRemovable() ? "Cartão SD / USB" : "Armazenamento";
+                        }
+                        if (volume.isRemovable()) label = label + " (removível)";
+                        volumes.add(new String[]{label, path});
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        // Reserva: pastas em /storage (SD e pendrive aparecem aqui)
+        try {
+            File[] entries = new File("/storage").listFiles();
+            if (entries != null) {
+                for (File entry : entries) {
+                    if (!entry.isDirectory()) continue;
+                    String name = entry.getName();
+                    if (name.equals("emulated") || name.equals("self")) continue;
+                    String path = entry.getAbsolutePath();
+                    if (!seen.add(path)) continue;
+                    volumes.add(new String[]{"Cartão SD / USB (" + name + ")", path});
+                }
+            }
+        } catch (Exception ignored) {
+        }
+
+        volumes.add(new String[]{"Todos os armazenamentos", ROOT_ALL});
+        return volumes;
+    }
+
+    // ---------- Pastas com senha ----------
+    private static JSONObject protectedFolders(Context context) {
+        try {
+            String raw = context.getSharedPreferences(NAS_PREFS, Context.MODE_PRIVATE)
+                    .getString("pastas_protegidas", "{}");
+            return new JSONObject(raw == null ? "{}" : raw);
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+
+    private static String passwordHash(String folder, String password) {
+        try {
+            java.security.MessageDigest digest =
+                    java.security.MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(("MeuAndroidNAS:" + folder + ":" + password)
+                    .getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            for (byte b : hash) sb.append(String.format(Locale.US, "%02x", b));
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    public static boolean isProtectedFolder(Context context, String rel) {
+        return protectedFolders(context).has(rel);
+    }
+
+    public static void setFolderPassword(Context context, String rel, String password) {
+        try {
+            JSONObject map = protectedFolders(context);
+            map.put(rel, passwordHash(rel, password));
+            context.getSharedPreferences(NAS_PREFS, Context.MODE_PRIVATE)
+                    .edit().putString("pastas_protegidas", map.toString()).apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    public static boolean removeFolderPassword(Context context, String rel, String password) {
+        try {
+            JSONObject map = protectedFolders(context);
+            String saved = map.optString(rel, "");
+            if (saved.isEmpty() || !saved.equals(passwordHash(rel, password))) return false;
+            map.remove(rel);
+            context.getSharedPreferences(NAS_PREFS, Context.MODE_PRIVATE)
+                    .edit().putString("pastas_protegidas", map.toString()).apply();
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    // Verdadeiro se o caminho está numa pasta protegida ainda bloqueada nesta sessão
+    private boolean isProtectedRel(String rel) {
+        String folder = protectedFolderFor(rel);
+        return folder != null && !UNLOCKED.get().contains(folder);
+    }
+
+    // ---------- FTP (gerenciador de arquivos do celular) ----------
+    public static final int FTP_PORT = 2121;
+    private ServerSocket ftpSocket;
+
+    private void startFtp() {
+        try {
+            ftpSocket = new ServerSocket(FTP_PORT);
+            ftpSocket.setReuseAddress(true);
+            Thread thread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    while (running && ftpSocket != null && !ftpSocket.isClosed()) {
+                        try {
+                            final Socket socket = ftpSocket.accept();
+                            if (clients != null) {
+                                clients.execute(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        handleFtp(socket);
+                                    }
+                                });
+                            }
+                        } catch (IOException e) {
+                            if (running) {
+                                lastError = "FTP: " + e.getMessage();
+                            }
+                        }
+                    }
+                }
+            }, "meu-android-nas-ftp");
+            thread.start();
+        } catch (Exception e) {
+            lastError = "Não consegui abrir o FTP na porta " + FTP_PORT + ": " + e.getMessage();
+        }
+    }
+
+    private void stopFtp() {
+        try {
+            if (ftpSocket != null) ftpSocket.close();
+        } catch (IOException ignored) {
+        }
+        ftpSocket = null;
+    }
+
+    private File ftpResolve(String cwd, String arg) {
+        String rel;
+        if (arg == null || arg.isEmpty()) {
+            rel = cwd;
+        } else if (arg.startsWith("/")) {
+            rel = arg.substring(1);
+        } else {
+            rel = cwd.isEmpty() ? arg : cwd + "/" + arg;
+        }
+        // Normaliza . e ..
+        List<String> parts = new ArrayList<>();
+        for (String part : rel.split("/")) {
+            if (part.isEmpty() || part.equals(".")) continue;
+            if (part.equals("..")) {
+                if (!parts.isEmpty()) parts.remove(parts.size() - 1);
+            } else {
+                parts.add(part);
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String part : parts) {
+            if (sb.length() > 0) sb.append("/");
+            sb.append(part);
+        }
+        String clean = sb.toString();
+        if (isProtectedRel(clean)) return null;
+        return resolve(clean);
+    }
+
+    private String ftpRel(String cwd, String arg) {
+        File file = ftpResolve(cwd, arg);
+        if (file == null) return null;
+        String path = file.getAbsolutePath();
+        if (isAllMode()) {
+            if (arg == null || arg.isEmpty() || arg.equals("/")) {
+                return cwd;
+            }
+            for (String[] volume : volumeEntries()) {
+                String base = new File(volume[1]).getAbsolutePath();
+                if (path.equals(base)) return volume[0];
+                if (path.startsWith(base + "/")) {
+                    return volume[0] + "/" + path.substring(base.length() + 1);
+                }
+            }
+            return null;
+        }
+        String rootPath = rootDir().getAbsolutePath();
+        if (path.equals(rootPath)) return "";
+        if (path.startsWith(rootPath + "/")) return path.substring(rootPath.length() + 1);
+        return null;
+    }
+
+    private void handleFtp(Socket socket) {
+        String cwd = "";
+        boolean authed = false;
+        String renameFrom = null;
+        ServerSocket passive = null;
+        try {
+            socket.setSoTimeout(300000);
+            java.io.BufferedReader reader = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+            OutputStream out = socket.getOutputStream();
+            ftpReply(out, "220 Meu Android NAS FTP pronto");
+            String line;
+            while ((line = reader.readLine()) != null) {
+                String command;
+                String arg;
+                int space = line.indexOf(' ');
+                if (space < 0) {
+                    command = line.trim().toUpperCase(Locale.US);
+                    arg = "";
+                } else {
+                    command = line.substring(0, space).trim().toUpperCase(Locale.US);
+                    arg = line.substring(space + 1).trim();
+                }
+
+                if (command.equals("USER")) {
+                    ftpReply(out, "331 Preciso da senha (o PIN do app)");
+                } else if (command.equals("PASS")) {
+                    authed = pin(this).equals(arg);
+                    if (!authed) {
+                        String folder = folderForPassword(arg);
+                        if (folder != null) {
+                            UNLOCKED.get().add(folder);
+                            authed = true;
+                        }
+                    }
+                    ftpReply(out, authed ? "230 Bem-vindo ao Meu Android NAS"
+                            : "530 Senha incorreta");
+                } else if (command.equals("QUIT")) {
+                    ftpReply(out, "221 Até logo");
+                    break;
+                } else if (!authed) {
+                    ftpReply(out, "530 Faça login primeiro");
+                } else if (command.equals("SYST")) {
+                    ftpReply(out, "215 UNIX Type: L8");
+                } else if (command.equals("FEAT")) {
+                    ftpReply(out, "211-Features:\r\n UTF8\r\n211 End");
+                } else if (command.equals("OPTS")) {
+                    ftpReply(out, "200 OK");
+                } else if (command.equals("NOOP")) {
+                    ftpReply(out, "200 OK");
+                } else if (command.equals("TYPE")) {
+                    ftpReply(out, "200 Tipo definido");
+                } else if (command.equals("PWD") || command.equals("XPWD")) {
+                    ftpReply(out, "257 \"/" + cwd + "\"");
+                } else if (command.equals("CWD") || command.equals("XCWD")) {
+                    String rel = ftpRel(cwd, arg);
+                    File dir = rel == null ? null : resolve(rel);
+                    if (dir != null && dir.isDirectory()) {
+                        cwd = rel;
+                        ftpReply(out, "250 Pasta atual: /" + cwd);
+                    } else {
+                        ftpReply(out, "550 Pasta não encontrada ou protegida");
+                    }
+                } else if (command.equals("CDUP") || command.equals("XCUP")) {
+                    cwd = parentPath(cwd);
+                    ftpReply(out, "250 Pasta atual: /" + cwd);
+                } else if (command.equals("PASV")) {
+                    if (passive != null) passive.close();
+                    passive = new ServerSocket(0);
+                    passive.setSoTimeout(30000);
+                    String ip = localAddress();
+                    if (ip.isEmpty()) ip = "127.0.0.1";
+                    int port = passive.getLocalPort();
+                    ftpReply(out, "227 Entering Passive Mode ("
+                            + ip.replace(".", ",") + "," + (port / 256) + "," + (port % 256) + ")");
+                } else if (command.equals("EPSV")) {
+                    if (passive != null) passive.close();
+                    passive = new ServerSocket(0);
+                    passive.setSoTimeout(30000);
+                    ftpReply(out, "229 Entering Extended Passive Mode (|||"
+                            + passive.getLocalPort() + "|)");
+                } else if (command.equals("LIST") || command.equals("NLST")
+                        || command.equals("MLSD")) {
+                    if (passive == null) {
+                        ftpReply(out, "425 Use PASV primeiro");
+                        continue;
+                    }
+                    String listArg = arg.startsWith("-") ? "" : arg;
+                    File dir = ftpResolve(cwd, listArg);
+                    ftpReply(out, "150 Abrindo conexão de dados");
+                    Socket data = passive.accept();
+                    passive.close();
+                    passive = null;
+                    OutputStream dataOut = data.getOutputStream();
+                    if (isAllMode() && cwd.isEmpty() && listArg.isEmpty()) {
+                        SimpleDateFormat fmt = new SimpleDateFormat("MMM dd HH:mm", Locale.US);
+                        for (String[] volume : volumeEntries()) {
+                            File volumeDir = new File(volume[1]);
+                            if (command.equals("NLST")) {
+                                dataOut.write((volume[0] + "\r\n").getBytes(StandardCharsets.UTF_8));
+                            } else if (command.equals("MLSD")) {
+                                dataOut.write(("Type=dir;Size=0; " + volume[0] + "\r\n")
+                                        .getBytes(StandardCharsets.UTF_8));
+                            } else {
+                                dataOut.write(("drwxr-xr-x 1 owner group 0 "
+                                        + fmt.format(new Date(volumeDir.lastModified()))
+                                        + " " + volume[0] + "\r\n").getBytes(StandardCharsets.UTF_8));
+                            }
+                        }
+                    } else if (dir != null && dir.isDirectory()) {
+                        File[] children = dir.listFiles();
+                        if (children != null) {
+                            Arrays.sort(children, new Comparator<File>() {
+                                @Override
+                                public int compare(File a, File b) {
+                                    return a.getName().compareToIgnoreCase(b.getName());
+                                }
+                            });
+                            SimpleDateFormat fmt = new SimpleDateFormat(
+                                    "MMM dd HH:mm", Locale.US);
+                            for (File child : children) {
+                                String childRel = cwd.isEmpty() ? child.getName()
+                                        : cwd + "/" + child.getName();
+                                if (isProtectedRel(childRel)) continue;
+                                if (command.equals("NLST")) {
+                                    dataOut.write((child.getName() + "\r\n")
+                                            .getBytes(StandardCharsets.UTF_8));
+                                } else if (command.equals("MLSD")) {
+                                    dataOut.write(("Type=" + (child.isDirectory() ? "dir" : "file")
+                                            + ";Size=" + (child.isDirectory() ? 0 : child.length())
+                                            + "; " + child.getName() + "\r\n")
+                                            .getBytes(StandardCharsets.UTF_8));
+                                } else {
+                                    String entry = (child.isDirectory() ? "drwxr-xr-x" : "-rw-r--r--")
+                                            + " 1 owner group " + (child.isDirectory() ? 0 : child.length())
+                                            + " " + fmt.format(new Date(child.lastModified()))
+                                            + " " + child.getName() + "\r\n";
+                                    dataOut.write(entry.getBytes(StandardCharsets.UTF_8));
+                                }
+                            }
+                        }
+                    }
+                    dataOut.flush();
+                    data.close();
+                    ftpReply(out, "226 Lista enviada");
+                } else if (command.equals("RETR")) {
+                    File file = ftpResolve(cwd, arg);
+                    if (passive == null) {
+                        ftpReply(out, "425 Use PASV primeiro");
+                    } else if (file == null || !file.isFile()) {
+                        ftpReply(out, "550 Arquivo não encontrado ou protegido");
+                    } else {
+                        ftpReply(out, "150 Enviando " + file.getName());
+                        Socket data = passive.accept();
+                        passive.close();
+                        passive = null;
+                        FileInputStream fis = new FileInputStream(file);
+                        OutputStream dataOut = data.getOutputStream();
+                        byte[] buffer = new byte[65536];
+                        int n;
+                        while ((n = fis.read(buffer)) >= 0) dataOut.write(buffer, 0, n);
+                        fis.close();
+                        dataOut.flush();
+                        data.close();
+                        ftpReply(out, "226 Transferência concluída");
+                    }
+                } else if (command.equals("STOR")) {
+                    File file = ftpResolve(cwd, arg);
+                    if (passive == null) {
+                        ftpReply(out, "425 Use PASV primeiro");
+                    } else if (file == null || file.isDirectory()) {
+                        ftpReply(out, "550 Destino inválido ou protegido");
+                    } else {
+                        ftpReply(out, "150 Recebendo " + file.getName());
+                        Socket data = passive.accept();
+                        passive.close();
+                        passive = null;
+                        File parent = file.getParentFile();
+                        if (parent != null && !parent.exists()) parent.mkdirs();
+                        InputStream dataIn = data.getInputStream();
+                        FileOutputStream fos = new FileOutputStream(file);
+                        byte[] buffer = new byte[65536];
+                        int n;
+                        while ((n = dataIn.read(buffer)) >= 0) fos.write(buffer, 0, n);
+                        fos.flush();
+                        fos.close();
+                        data.close();
+                        ftpReply(out, "226 Transferência concluída");
+                    }
+                } else if (command.equals("DELE")) {
+                    File file = ftpResolve(cwd, arg);
+                    if (file != null && file.isFile() && file.delete()) {
+                        ftpReply(out, "250 Arquivo excluído");
+                    } else {
+                        ftpReply(out, "550 Não consegui excluir");
+                    }
+                } else if (command.equals("RMD") || command.equals("XRMD")) {
+                    File dir = ftpResolve(cwd, arg);
+                    if (dir != null && dir.isDirectory() && deleteRecursive(dir)) {
+                        ftpReply(out, "250 Pasta excluída");
+                    } else {
+                        ftpReply(out, "550 Não consegui excluir a pasta");
+                    }
+                } else if (command.equals("MKD") || command.equals("XMKD")) {
+                    File dir = ftpResolve(cwd, arg);
+                    if (dir != null && (dir.exists() || dir.mkdirs())) {
+                        ftpReply(out, "257 Pasta criada");
+                    } else {
+                        ftpReply(out, "550 Não consegui criar a pasta");
+                    }
+                } else if (command.equals("RNFR")) {
+                    File file = ftpResolve(cwd, arg);
+                    if (file != null && file.exists()) {
+                        renameFrom = ftpRel(cwd, arg);
+                        ftpReply(out, "350 Pronto para renomear");
+                    } else {
+                        ftpReply(out, "550 Não encontrado ou protegido");
+                    }
+                } else if (command.equals("RNTO")) {
+                    File from = renameFrom == null ? null : resolve(renameFrom);
+                    File to = ftpResolve(cwd, arg);
+                    if (from != null && to != null && from.renameTo(to)) {
+                        ftpReply(out, "250 Renomeado");
+                    } else {
+                        ftpReply(out, "550 Não consegui renomear");
+                    }
+                    renameFrom = null;
+                } else if (command.equals("SIZE")) {
+                    File file = ftpResolve(cwd, arg);
+                    if (file != null && file.isFile()) {
+                        ftpReply(out, "213 " + file.length());
+                    } else {
+                        ftpReply(out, "550 Não encontrado");
+                    }
+                } else if (command.equals("MDTM")) {
+                    File file = ftpResolve(cwd, arg);
+                    if (file != null && file.exists()) {
+                        SimpleDateFormat fmt = new SimpleDateFormat(
+                                "yyyyMMddHHmmss", Locale.US);
+                        ftpReply(out, "213 " + fmt.format(new Date(file.lastModified())));
+                    } else {
+                        ftpReply(out, "550 Não encontrado");
+                    }
+                } else {
+                    ftpReply(out, "502 Comando não suportado");
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            try {
+                if (passive != null) passive.close();
+            } catch (IOException ignored) {
+            }
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    private void ftpReply(OutputStream out, String text) throws IOException {
+        out.write((translate(this, text) + "\r\n").getBytes(StandardCharsets.UTF_8));
+        out.flush();
+    }
+
+    // ---------- Idioma ----------
+    public static String language(Context context) {
+        String value = context.getSharedPreferences(NAS_PREFS, Context.MODE_PRIVATE)
+                .getString("idioma", "pt");
+        return value == null ? "pt" : value;
+    }
+
+    public static void setLanguage(Context context, String lang) {
+        context.getSharedPreferences(NAS_PREFS, Context.MODE_PRIVATE)
+                .edit().putString("idioma", lang).apply();
+    }
+
+    public static void setAccessPassword(Context context, String password) {
+        context.getSharedPreferences(NAS_PREFS, Context.MODE_PRIVATE)
+                .edit().putString("pin", password).apply();
+    }
+
+    // {português, inglês, espanhol} — frases mais longas primeiro
+    private static final String[][] PHRASES = {
+            {"Digite o PIN de 4 números que aparece no app", "Type the access password shown in the app", "Escribe la contraseña de acceso que aparece en la app"},
+            {"para acessar os arquivos deste Dispositivo", "to access the files on this Device", "para acceder a los archivos de este Dispositivo"},
+            {"Só quer deixar um recado?", "Just want to leave a message?", "¿Solo quieres dejar un mensaje?"},
+            {"O app ainda não tem permissão para ver os arquivos.", "The app does not have permission to see the files yet.", "La app aún no tiene permiso para ver los archivos."},
+            {"e toque em", "and tap", "y toca"},
+            {"Permitir acesso aos arquivos", "Allow access to files", "Permitir acceso a los archivos"},
+            {"Depois recarregue esta página.", "Then reload this page.", "Después recarga esta página."},
+            {"Pasta não encontrada ou sem acesso.", "Folder not found or no access.", "Carpeta no encontrada o sin acceso."},
+            {"Voltar para a pasta principal", "Back to the main folder", "Volver a la carpeta principal"},
+            {"Arquivos do Dispositivo Android, acessíveis neste Dispositivo.", "Files from the Android Device, accessible on this Device.", "Archivos del Dispositivo Android, accesibles en este Dispositivo."},
+            {"Buscar nesta pasta…", "Search in this folder…", "Buscar en esta carpeta…"},
+            {"Enviar arquivos para esta pasta", "Upload files to this folder", "Enviar archivos a esta carpeta"},
+            {"Nova pasta", "New folder", "Nueva carpeta"},
+            {"Nome da pasta", "Folder name", "Nombre de la carpeta"},
+            {"Criar pasta", "Create folder", "Crear carpeta"},
+            {"O Android não deixou ver o conteúdo desta pasta.", "Android did not allow viewing this folder's contents.", "Android no permitió ver el contenido de esta carpeta."},
+            {"Confira no Dispositivo Android se o app tem a permissão", "Check on the Android Device whether the app has the permission", "Comprueba en el Dispositivo Android si la app tiene el permiso"},
+            {"Acesso a todos os arquivos", "All files access", "Acceso a todos los archivos"},
+            {"Nenhuma pasta aqui.", "No folders here.", "No hay carpetas aquí."},
+            {"Nenhum arquivo aqui.", "No files here.", "No hay archivos aquí."},
+            {"Pasta vazia", "Empty folder", "Carpeta vacía"},
+            {"Cor da pasta", "Folder color", "Color de la carpeta"},
+            {"Mudar cor", "Change color", "Cambiar color"},
+            {"Baixar .zip", "Download .zip", "Descargar .zip"},
+            {"Escolha pelo menos um arquivo.", "Choose at least one file.", "Elige al menos un archivo."},
+            {"falha de rede", "network failure", "fallo de red"},
+            {"Pronto! Recarregando…", "Done! Reloading…", "¡Listo! Recargando…"},
+            {"Enviando ", "Uploading ", "Enviando "},
+            {" de ", " of ", " de "},
+            {"Armazenamento do Dispositivo Android", "Android Device storage", "Almacenamiento del Dispositivo Android"},
+            {"usados de", "used of", "usados de"},
+            {"livres", "free", "libres"},
+            {"As mensagens ficam salvas no Dispositivo Android.", "Messages are saved on the Android Device.", "Los mensajes se guardan en el Dispositivo Android."},
+            {"Nenhuma mensagem ainda. Seja o primeiro!", "No messages yet. Be the first!", "Aún no hay mensajes. ¡Sé el primero!"},
+            {"Seu nome", "Your name", "Tu nombre"},
+            {"Mensagem", "Message", "Mensaje"},
+            {"Enviar para o mural", "Post to the board", "Enviar al tablero"},
+            {"Mensagens", "Messages", "Mensajes"},
+            {"Funcionou!", "It worked!", "¡Funcionó!"},
+            {"Toque na foto para ampliar ou voltar ao tamanho da tela.", "Tap the photo to zoom in or back to fit the screen.", "Toca la foto para ampliarla o volver al tamaño de la pantalla."},
+            {"Também dá pra usar a pinça com dois dedos.", "You can also pinch with two fingers.", "También puedes usar el gesto de pinza con dos dedos."},
+            {"Arquivo não encontrado", "File not found", "Archivo no encontrado"},
+            {"Pasta não encontrada", "Folder not found", "Carpeta no encontrada"},
+            {"Pasta protegida com senha", "Password-protected folder", "Carpeta protegida con contraseña"},
+            {"Esta pasta está bloqueada. Digite a senha criada no app para acessar.", "This folder is locked. Type the password created in the app to access it.", "Esta carpeta está bloqueada. Escribe la contraseña creada en la app para acceder."},
+            {"Senha incorreta. Tente de novo.", "Wrong password. Try again.", "Contraseña incorrecta. Inténtalo de nuevo."},
+            {"Desbloquear pasta", "Unlock folder", "Desbloquear carpeta"},
+            {"Senha da pasta", "Folder password", "Contraseña de la carpeta"},
+            {"PIN incorreto. Tente de novo.", "Wrong password. Try again.", "Contraseña incorrecta. Inténtalo de nuevo."},
+            {"Abrir o mural", "Open the board", "Abrir el tablero"},
+            {"Seus arquivos na sua rede Wi-Fi", "Your files on your Wi-Fi network", "Tus archivos en tu red Wi-Fi"},
+            {"Armazenamento disponível na rede", "Storage available on the network", "Almacenamiento disponible en la red"},
+            {"Escolha o que o servidor vai mostrar: o armazenamento do Dispositivo Android, um cartão SD, um pendrive conectado, ou todos de uma vez.", "Choose what the server shows: the Android Device storage, an SD card, a connected USB drive, or all at once.", "Elige lo que muestra el servidor: el almacenamiento del Dispositivo Android, una tarjeta SD, un pendrive conectado, o todos a la vez."},
+            {"Atualizar lista de armazenamentos", "Refresh storage list", "Actualizar lista de almacenamientos"},
+            {"Pastas com senha", "Password folders", "Carpetas con contraseña"},
+            {"Uma pasta com senha fica bloqueada na rede: ela não abre pelo site, pelo Windows nem pelo gerenciador de arquivos até você tirar a senha aqui no app.", "A password folder is locked on the network: whoever accesses it must type the password created here in the app.", "Una carpeta con contraseña queda bloqueada en la red: quien acceda debe escribir la contraseña creada aquí en la app."},
+            {"Não consegui listar as pastas. Confira a permissão de acesso aos arquivos.", "Could not list folders. Check the file access permission.", "No pude listar las carpetas. Comprueba el permiso de acceso a los archivos."},
+            {"Nenhuma pasta neste armazenamento.", "No folders in this storage.", "No hay carpetas en este almacenamiento."},
+            {"Tirar senha", "Remove password", "Quitar contraseña"},
+            {"Colocar senha", "Set password", "Poner contraseña"},
+            {"Abrir o site neste Dispositivo Android", "Open the site on this Android Device", "Abrir el sitio en este Dispositivo Android"},
+            {"Formas de acesso", "Ways to access", "Formas de acceso"},
+            {"Site no navegador do Dispositivo", "Site in the Device browser", "Sitio en el navegador del Dispositivo"},
+            {"Windows (Explorador de Arquivos → Mapear unidade de rede)", "Windows (File Explorer → Map network drive)", "Windows (Explorador de archivos → Conectar a unidad de red)"},
+            {"Gerenciador de arquivos do celular (FTP ou WebDAV, em “armazenamento de rede/remoto”)", "Phone file manager (FTP or WebDAV, under “network/remote storage”)", "Gestor de archivos del celular (FTP o WebDAV, en “almacenamiento de red/remoto”)"},
+            {"Usuário: nas · Senha: o PIN acima", "User: nas · Password: the access password above", "Usuario: nas · Contraseña: la contraseña de acceso de arriba"},
+            {"Dicas: mantenha o Dispositivo Android ligado, na tomada e conectado ao Wi-Fi. O Dispositivo que vai acessar precisa estar na mesma rede. Se o Android fechar o app, desative a otimização de bateria para ele.", "Tips: keep the Android Device on, plugged in and connected to Wi-Fi. The accessing Device must be on the same network. If Android closes the app, disable battery optimization for it.", "Consejos: mantén el Dispositivo Android encendido, enchufado y conectado al Wi-Fi. El Dispositivo que accede debe estar en la misma red. Si Android cierra la app, desactiva la optimización de batería para ella."},
+            {"Servidor ligado", "Server on", "Servidor encendido"},
+            {"Servidor desligado", "Server off", "Servidor apagado"},
+            {"Ligar servidor", "Start server", "Encender servidor"},
+            {"Desligar servidor", "Stop server", "Apagar servidor"},
+            {"Ligando servidor…", "Starting server…", "Encendiendo servidor…"},
+            {"Toque em “Ligar servidor” para começar.", "Tap “Start server” to begin.", "Toca “Encender servidor” para empezar."},
+            {"IP do Wi-Fi não detectado", "Wi-Fi IP not detected", "IP de Wi-Fi no detectada"},
+            {"PIN de acesso", "Access password", "Contraseña de acceso"},
+            {"Ligue o servidor primeiro", "Start the server first", "Enciende el servidor primero"},
+            {"Acesso aos arquivos já permitido", "File access already allowed", "Acceso a los archivos ya permitido"},
+            {"Armazenamento alterado", "Storage changed", "Almacenamiento cambiado"},
+            {"Lista atualizada", "List updated", "Lista actualizada"},
+            {"Todos os armazenamentos", "All storage", "Todos los almacenamientos"},
+            {"Cartão SD / USB", "SD card / USB", "Tarjeta SD / USB"},
+            {"removível", "removable", "extraíble"},
+            {"Disponível na rede", "Available on the network", "Disponible en la red"},
+            {"Não consegui ler o armazenamento selecionado.", "Could not read the selected storage.", "No pude leer el almacenamiento seleccionado."},
+            {"carregando", "charging", "cargando"},
+            {"Bateria do Dispositivo Android", "Android Device battery", "Batería del Dispositivo Android"},
+            {"Escolha qual armazenamento você quer acessar.", "Choose which storage you want to access.", "Elige qué almacenamiento quieres acceder."},
+            {"Armazenamentos", "Storage devices", "Almacenamientos"},
+            {"usado", "used", "usado"},
+            {"usados", "used", "usados"},
+            {"Configurações", "Settings", "Configuración"},
+            {"Idioma", "Language", "Idioma"},
+            {"Senha de acesso", "Access password", "Contraseña de acceso"},
+            {"Criar senha de acesso", "Create access password", "Crear contraseña de acceso"},
+            {"Essa senha será pedida para quem acessar pelo site, pelo Windows e pelo gerenciador de arquivos.", "This password will be asked from whoever accesses via the site, Windows and the file manager.", "Esta contraseña se pedirá a quien acceda por el sitio, Windows y el gestor de archivos."},
+            {"Use pelo menos 4 caracteres", "Use at least 4 characters", "Usa al menos 4 caracteres"},
+            {"Senha de acesso alterada", "Access password changed", "Contraseña de acceso cambiada"},
+            {"Confirmar", "Confirm", "Confirmar"},
+            {"Cancelar", "Cancel", "Cancelar"},
+            {"Senha", "Password", "Contraseña"},
+            {"Senha incorreta", "Wrong password", "Contraseña incorrecta"},
+            {"Arquivos", "Files", "Archivos"},
+            {"Armazenamento", "Storage", "Almacenamiento"},
+            {"Servidor", "Server", "Servidor"},
+            {"Mural", "Board", "Tablero"},
+            {"Entrar", "Enter", "Entrar"},
+            {"Enviar", "Upload", "Enviar"},
+            {"Abrir", "Open", "Abrir"},
+            {"Baixar", "Download", "Descargar"},
+            {"Excluir", "Delete", "Eliminar"},
+            {"Voltar", "Back", "Volver"},
+            {"Pastas", "Folders", "Carpetas"},
+            {"item", "item", "elemento"},
+            {"itens", "items", "elementos"},
+            {"Total", "Total", "Total"},
+            {"Meu Android NAS ligado", "My Android NAS is on", "Mi Android NAS encendido"},
+            {"Mantém o Meu Android NAS no ar", "Keeps My Android NAS running", "Mantiene Mi Android NAS activo"},
+            {"FTP pronto", "FTP ready", "FTP listo"},
+            {"Preciso da senha (o PIN do app)", "Password required (the app access password)", "Necesito la contraseña (la de acceso de la app)"},
+            {"Bem-vindo ao Meu Android NAS", "Welcome to My Android NAS", "Bienvenido a Mi Android NAS"},
+            {"Faça login primeiro", "Log in first", "Inicia sesión primero"},
+            {"Até logo", "Goodbye", "Hasta luego"},
+    };
+
+    public static String translate(Context context, String text) {
+        if (text == null) return null;
+        String lang = language(context);
+        if ("pt".equals(lang)) return text;
+        int index = "en".equals(lang) ? 1 : 2;
+        String result = text;
+        for (String[] phrase : PHRASES) {
+            if (result.contains(phrase[0])) {
+                result = result.replace(phrase[0], phrase[index]);
+            }
+        }
+        return result;
+    }
+
+    // ---------- Desbloqueio de pastas ----------
+    private static final ThreadLocal<java.util.Set<String>> UNLOCKED =
+            new ThreadLocal<java.util.Set<String>>() {
+                @Override
+                protected java.util.Set<String> initialValue() {
+                    return new java.util.HashSet<>();
+                }
+            };
+
+    private String protectedFolderFor(String rel) {
+        if (rel == null || rel.isEmpty()) return null;
+        String clean = rel.replace("\\", "/");
+        while (clean.startsWith("/")) clean = clean.substring(1);
+        if (isAllMode()) {
+            int slash = clean.indexOf('/');
+            if (slash > 0) {
+                String inner = protectedFolderFor(clean.substring(slash + 1));
+                if (inner != null) return inner;
+            }
+        }
+        JSONObject map = protectedFolders(this);
+        java.util.Iterator<String> keys = map.keys();
+        while (keys.hasNext()) {
+            String folder = keys.next();
+            if (clean.equals(folder) || clean.startsWith(folder + "/")) return folder;
+        }
+        return null;
+    }
+
+    private String unlockToken(String folder) {
+        String saved = protectedFolders(this).optString(folder, "");
+        try {
+            java.security.MessageDigest digest =
+                    java.security.MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(("unlock:" + folder + ":" + saved + ":" + sessionToken())
+                    .getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            for (byte b : hash) sb.append(String.format(Locale.US, "%02x", b));
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private void loadUnlockedFromCookie(Map<String, String> headers) {
+        java.util.Set<String> unlocked = UNLOCKED.get();
+        unlocked.clear();
+        String cookie = headers.getOrDefault("cookie", "");
+        JSONObject map = protectedFolders(this);
+        java.util.Iterator<String> keys = map.keys();
+        while (keys.hasNext()) {
+            String folder = keys.next();
+            if (cookie.contains("desbloqueio=" + unlockToken(folder))
+                    || cookie.contains("," + unlockToken(folder))) {
+                unlocked.add(folder);
+            }
+        }
+    }
+
+    private boolean verifyFolderPassword(String folder, String password) {
+        String saved = protectedFolders(this).optString(folder, "");
+        return !saved.isEmpty() && saved.equals(passwordHash(folder, password));
+    }
+
+    // Retorna a pasta cuja senha é esta, ou null
+    private String folderForPassword(String password) {
+        JSONObject map = protectedFolders(this);
+        java.util.Iterator<String> keys = map.keys();
+        while (keys.hasNext()) {
+            String folder = keys.next();
+            if (verifyFolderPassword(folder, password)) return folder;
+        }
+        return null;
+    }
+
+    private String unlockHtml(String rel, String error) {
+        String folder = protectedFolderFor(rel);
+        String name = folder == null ? rel : folder;
+        return layoutStart("Pasta protegida com senha", "arquivos")
+                + "<div class=\"cartao\" style=\"max-width:440px;margin:24px auto\">"
+                + "<div style=\"font-size:44px\">🔒</div>"
+                + "<h1 style=\"font-size:26px\">Pasta protegida com senha</h1>"
+                + "<p class=\"meta\"><strong>" + escapeHtml(name) + "</strong></p>"
+                + "<p class=\"meta\">Esta pasta está bloqueada. Digite a senha criada no app para acessar.</p>"
+                + (error.isEmpty() ? "" : "<p class=\"erro\">" + escapeHtml(error) + "</p>")
+                + "<form method=\"post\" action=\"/desbloquear\">"
+                + "<input type=\"hidden\" name=\"path\" value=\"" + escapeHtml(rel) + "\">"
+                + "<label for=\"senha\">Senha da pasta</label>"
+                + "<input id=\"senha\" name=\"senha\" type=\"password\" autocomplete=\"current-password\" required autofocus>"
+                + "<button type=\"submit\">Desbloquear pasta</button></form>"
+                + "<p class=\"meta\" style=\"margin-top:14px\"><a href=\"/arquivos\">Voltar</a></p>"
+                + "</div>" + layoutEnd();
+    }
+
+    // ---------- Todos os armazenamentos (raiz virtual) ----------
+    private boolean isAllMode() {
+        return ROOT_ALL.equals(selectedRoot(this));
+    }
+
+    // Volumes reais {rótulo, caminho absoluto}, sem a opção "todos"
+    private List<String[]> volumeEntries() {
+        List<String[]> entries = new ArrayList<>();
+        for (String[] volume : storageVolumes(this)) {
+            if (ROOT_ALL.equals(volume[1])) continue;
+            String path = volume[1].isEmpty()
+                    ? Environment.getExternalStorageDirectory().getAbsolutePath()
+                    : volume[1];
+            entries.add(new String[]{volume[0], path});
+        }
+        return entries;
+    }
+
+    private String volumesHtml() {
+        StringBuilder html = new StringBuilder();
+        html.append(layoutStart("Arquivos", "arquivos"));
+        html.append("<h1>Arquivos</h1>")
+                .append("<p class=\"meta\">Escolha qual armazenamento você quer acessar.</p>")
+                .append("<input class=\"busca\" id=\"busca\" type=\"search\" placeholder=\"Buscar nesta pasta…\">");
+        if (!hasFileAccess(this)) {
+            html.append("<div class=\"cartao\"><p class=\"erro\">O app ainda não tem permissão para ver os arquivos.</p>")
+                    .append("<p class=\"meta\">No Dispositivo Android, abra o app <strong>Meu Android NAS</strong> e toque em ")
+                    .append("<strong>“Permitir acesso aos arquivos”</strong>. Depois recarregue esta página.</p></div>");
+        }
+        List<String[]> volumes = volumeEntries();
+        html.append("<h2>Armazenamentos <span class=\"qtd\">").append(volumes.size()).append("</span></h2>");
+        html.append("<div class=\"grade\">");
+        for (String[] volume : volumes) {
+            File dir = new File(volume[1]);
+            File[] inside = dir.listFiles();
+            int count = inside == null ? 0 : inside.length;
+            String countLabel = count == 0 ? "Pasta vazia"
+                    : count == 1 ? "1 item" : count + " itens";
+            String storageInfo = "";
+            try {
+                StatFs stat = new StatFs(volume[1]);
+                storageInfo = formatSize(stat.getAvailableBytes()) + " livres de "
+                        + formatSize(stat.getTotalBytes());
+            } catch (Exception ignored) {
+            }
+            html.append("<article class=\"pasta\" data-nome=\"")
+                    .append(escapeHtml(volume[0].toLowerCase(Locale.US)))
+                    .append("\" style=\"background:").append(folderColor(volume[0])).append("\">")
+                    .append("<a class=\"nome\" href=\"/arquivos?path=").append(urlEncode(volume[0]))
+                    .append("\">💾 ").append(escapeHtml(volume[0])).append("</a>")
+                    .append("<div class=\"itens\">").append(countLabel);
+            if (!storageInfo.isEmpty()) {
+                html.append("<br>").append(storageInfo);
+            }
+            html.append("</div><div class=\"acoes\">")
+                    .append("<a class=\"botao\" href=\"/arquivos?path=").append(urlEncode(volume[0]))
+                    .append("\">Abrir</a></div></article>");
+        }
+        html.append("</div>");
+        html.append("<script>document.getElementById('busca').addEventListener('input',e=>{")
+                .append("const q=e.target.value.toLowerCase();")
+                .append("document.querySelectorAll('[data-nome]').forEach(el=>{")
+                .append("el.style.display=el.dataset.nome.includes(q)?'':'none';});});</script>");
+        html.append(layoutEnd());
+        return html.toString();
+    }
+
+    // ---------- HTTP ----------
+    private void handleClient(Socket socket) {
+        try {
+            socket.setSoTimeout(120000);
+            BufferedInputStream in = new BufferedInputStream(socket.getInputStream(), 65536);
+            OutputStream out = socket.getOutputStream();
+
+            String headerText = readHeaders(in);
+            if (headerText == null || headerText.trim().isEmpty()) {
+                socket.close();
+                return;
+            }
+            String[] lines = headerText.split("\r\n");
+            String[] parts = lines[0].trim().split("\\s+");
+            String method = parts.length > 0 ? parts[0].toUpperCase(Locale.US) : "GET";
+            String rawPath = parts.length > 1 ? parts[1] : "/";
+            String path = rawPath;
+            Map<String, String> query = new HashMap<>();
+            int q = rawPath.indexOf('?');
+            if (q >= 0) {
+                path = rawPath.substring(0, q);
+                query = parseForm(rawPath.substring(q + 1));
+            }
+            Map<String, String> headers = new HashMap<>();
+            for (int i = 1; i < lines.length; i++) {
+                int colon = lines[i].indexOf(':');
+                if (colon > 0) {
+                    headers.put(lines[i].substring(0, colon).trim().toLowerCase(Locale.US),
+                            lines[i].substring(colon + 1).trim());
+                }
+            }
+            long contentLength = 0;
+            try {
+                contentLength = Long.parseLong(headers.getOrDefault("content-length", "0"));
+            } catch (Exception ignored) {
+            }
+
+            boolean authed = isAuthed(headers);
+            loadUnlockedFromCookie(headers);
+
+            // WebDAV para o Explorador de Arquivos do Windows
+            if (path.equals("/dav") || path.startsWith("/dav/")) {
+                handleDav(in, out, method, path, headers, contentLength);
+                out.flush();
+                socket.close();
+                return;
+            }
+
+            // Upload em streaming (arquivo grande não vai pra memória)
+            if ("POST".equals(method) && "/upload".equals(path)) {
+                if (!authed) {
+                    drain(in, contentLength);
+                    send(out, 401, "text/plain; charset=utf-8", "PIN necessário");
+                } else {
+                    handleUpload(in, out, query, contentLength);
+                }
+                out.flush();
+                socket.close();
+                return;
+            }
+
+            String body = "";
+            if (contentLength > 0) {
+                int toRead = (int) Math.min(contentLength, 262144);
+                byte[] buffer = new byte[toRead];
+                int read = 0;
+                while (read < toRead) {
+                    int n = in.read(buffer, read, toRead - read);
+                    if (n < 0) break;
+                    read += n;
+                }
+                body = new String(buffer, 0, read, StandardCharsets.UTF_8);
+            }
+
+            if ("POST".equals(method) && "/login".equals(path)) {
+                Map<String, String> form = parseForm(body);
+                if (pin(this).equals(form.getOrDefault("pin", "").trim())) {
+                    sendRedirect(out, "/arquivos", "sessao=" + sessionToken() + "; Path=/; Max-Age=2592000; HttpOnly");
+                } else {
+                    send(out, 200, "text/html; charset=utf-8", loginHtml("PIN incorreto. Tente de novo."));
+                }
+            } else if ("GET".equals(method) && ("/".equals(path) || "/index.html".equals(path))) {
+                if (authed) {
+                    sendRedirect(out, "/arquivos", null);
+                } else {
+                    send(out, 200, "text/html; charset=utf-8", loginHtml(""));
+                }
+            } else if ("GET".equals(method) && "/arquivos".equals(path)) {
+                if (!authed) {
+                    sendRedirect(out, "/", null);
+                } else {
+                    send(out, 200, "text/html; charset=utf-8", filesHtml(query.getOrDefault("path", "")));
+                }
+            } else if ("GET".equals(method) && "/baixar".equals(path)) {
+                if (!authed) sendRedirect(out, "/", null);
+                else serveFile(out, query.getOrDefault("path", ""), true, headers.get("range"));
+            } else if ("GET".equals(method) && "/icone.png".equals(path)) {
+                serveIcon(out);
+            } else if ("GET".equals(method) && "/abrir".equals(path)) {
+                if (!authed) {
+                    sendRedirect(out, "/", null);
+                } else {
+                    String rel = query.getOrDefault("path", "");
+                    File target = resolve(rel);
+                    String mime = target == null ? "" : mimeType(target.getName());
+                    if (target != null && target.isFile()
+                            && (mime.startsWith("image/") || mime.startsWith("video/")
+                            || mime.startsWith("audio/"))) {
+                        send(out, 200, "text/html; charset=utf-8", viewerHtml(rel, target, mime));
+                    } else {
+                        serveFile(out, rel, false, headers.get("range"));
+                    }
+                }
+            } else if ("GET".equals(method) && "/ver".equals(path)) {
+                if (!authed) sendRedirect(out, "/", null);
+                else serveFile(out, query.getOrDefault("path", ""), false, headers.get("range"));
+            } else if ("GET".equals(method) && "/baixar-pasta".equals(path)) {
+                if (!authed) sendRedirect(out, "/", null);
+                else serveZip(out, query.getOrDefault("path", ""));
+            } else if ("POST".equals(method) && "/nova-pasta".equals(path)) {
+                if (!authed) {
+                    sendRedirect(out, "/", null);
+                } else {
+                    Map<String, String> form = parseForm(body);
+                    String parent = form.getOrDefault("path", "");
+                    String name = sanitizeName(form.getOrDefault("nome", ""));
+                    File dir = resolve(parent);
+                    if (dir != null && !name.isEmpty()) {
+                        new File(dir, name).mkdirs();
+                    }
+                    sendRedirect(out, "/arquivos?path=" + urlEncode(parent), null);
+                }
+            } else if ("POST".equals(method) && "/desbloquear".equals(path)) {
+                if (!authed) {
+                    sendRedirect(out, "/", null);
+                } else {
+                    Map<String, String> form = parseForm(body);
+                    String rel = form.getOrDefault("path", "");
+                    String folder = protectedFolderFor(rel);
+                    if (folder != null && verifyFolderPassword(folder, form.getOrDefault("senha", ""))) {
+                        String existing = headers.getOrDefault("cookie", "");
+                        StringBuilder cookieValue = new StringBuilder("desbloqueio=");
+                        java.util.Set<String> unlocked = new java.util.HashSet<>(UNLOCKED.get());
+                        unlocked.add(folder);
+                        boolean first = true;
+                        for (String f : unlocked) {
+                            if (!first) cookieValue.append(",");
+                            cookieValue.append(unlockToken(f));
+                            first = false;
+                        }
+                        cookieValue.append("; Path=/; HttpOnly");
+                        sendRedirect(out, "/arquivos?path=" + urlEncode(rel), cookieValue.toString());
+                    } else {
+                        send(out, 200, "text/html; charset=utf-8",
+                                unlockHtml(rel, "Senha incorreta. Tente de novo."));
+                    }
+                }
+            } else if ("POST".equals(method) && "/cor-pasta".equals(path)) {
+                if (!authed) {
+                    sendRedirect(out, "/", null);
+                } else {
+                    Map<String, String> form = parseForm(body);
+                    saveFolderColor(form.getOrDefault("path", ""), form.getOrDefault("cor", ""));
+                    sendRedirect(out, "/arquivos?path=" + urlEncode(form.getOrDefault("voltar", "")), null);
+                }
+            } else if ("POST".equals(method) && "/excluir".equals(path)) {
+                if (!authed) {
+                    sendRedirect(out, "/", null);
+                } else {
+                    Map<String, String> form = parseForm(body);
+                    String target = form.getOrDefault("path", "");
+                    File file = resolve(target);
+                    if (file != null && !file.equals(rootDir())) {
+                        deleteRecursive(file);
+                    }
+                    sendRedirect(out, "/arquivos?path=" + urlEncode(parentPath(target)), null);
+                }
+            } else if ("GET".equals(method) && "/mural".equals(path)) {
+                send(out, 200, "text/html; charset=utf-8", pageHtml());
+            } else if ("POST".equals(method) && "/mensagens".equals(path)) {
+                Map<String, String> form = parseForm(body);
+                String name = trimLimit(form.get("nome"), 60);
+                String text = trimLimit(form.get("mensagem"), 500);
+                if (!name.isEmpty() && !text.isEmpty()) {
+                    addMessage(name, text);
+                }
+                sendRedirect(out, "/mural", null);
+            } else if ("GET".equals(method) && "/api/mensagens".equals(path)) {
+                send(out, 200, "application/json; charset=utf-8", loadMessages().toString());
+            } else if ("GET".equals(method) && "/favicon.ico".equals(path)) {
+                send(out, 204, "text/plain", "");
+            } else {
+                send(out, 404, "text/html; charset=utf-8",
+                        "<!doctype html><html lang=\"pt-BR\"><meta charset=\"utf-8\">"
+                                + "<title>Não encontrado</title><h1>Página não encontrada</h1>"
+                                + "<p><a href=\"/\">Voltar</a></p></html>");
+            }
+            out.flush();
+            socket.close();
+        } catch (Exception ignored) {
+            try {
+                socket.close();
+            } catch (IOException ignoredAgain) {
+            }
+        }
+    }
+
+    private String readHeaders(BufferedInputStream in) throws IOException {
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        int state = 0; // procura \r\n\r\n
+        int b;
+        while ((b = in.read()) != -1) {
+            buffer.write(b);
+            if (buffer.size() > 65536) break;
+            if (state == 0 && b == '\r') state = 1;
+            else if (state == 1 && b == '\n') state = 2;
+            else if (state == 2 && b == '\r') state = 3;
+            else if (state == 3 && b == '\n') break;
+            else state = (b == '\r') ? 1 : 0;
+        }
+        if (buffer.size() == 0) return null;
+        return buffer.toString("UTF-8");
+    }
+
+    private void drain(InputStream in, long length) {
+        try {
+            byte[] buffer = new byte[8192];
+            long remaining = length;
+            while (remaining > 0) {
+                int n = in.read(buffer, 0, (int) Math.min(buffer.length, remaining));
+                if (n < 0) break;
+                remaining -= n;
+            }
+        } catch (IOException ignored) {
+        }
+    }
+
+    private boolean isAuthed(Map<String, String> headers) {
+        String cookie = headers.getOrDefault("cookie", "");
+        return cookie.contains("sessao=" + sessionToken());
+    }
+
+    private void handleUpload(BufferedInputStream in, OutputStream out,
+                              Map<String, String> query, long contentLength) throws IOException {
+        String dirPath = query.getOrDefault("path", "");
+        String name = sanitizeName(query.getOrDefault("nome", ""));
+        File dir = resolve(dirPath);
+        if (dir == null || !dir.isDirectory() || name.isEmpty()) {
+            drain(in, contentLength);
+            send(out, 400, "text/plain; charset=utf-8", "Pasta ou nome inválido");
+            return;
+        }
+        File target = new File(dir, name);
+        int counter = 1;
+        while (target.exists()) {
+            String base = name;
+            String ext = "";
+            int dot = name.lastIndexOf('.');
+            if (dot > 0) {
+                base = name.substring(0, dot);
+                ext = name.substring(dot);
+            }
+            target = new File(dir, base + " (" + counter + ")" + ext);
+            counter++;
+        }
+        FileOutputStream fos = new FileOutputStream(target);
+        byte[] buffer = new byte[65536];
+        long remaining = contentLength;
+        while (remaining > 0) {
+            int n = in.read(buffer, 0, (int) Math.min(buffer.length, remaining));
+            if (n < 0) break;
+            fos.write(buffer, 0, n);
+            remaining -= n;
+        }
+        fos.flush();
+        fos.close();
+        send(out, 200, "text/plain; charset=utf-8", "OK: " + target.getName());
+    }
+
+    // ---------- Arquivos ----------
+    private File resolve(String relative) {
+        try {
+            String clean = relative == null ? "" : relative.replace("\\", "/");
+            while (clean.startsWith("/")) clean = clean.substring(1);
+            if (isProtectedRel(clean)) return null;
+            if (isAllMode()) {
+                if (clean.isEmpty()) {
+                    return Environment.getExternalStorageDirectory().getCanonicalFile();
+                }
+                int slash = clean.indexOf('/');
+                String label = slash < 0 ? clean : clean.substring(0, slash);
+                String rest = slash < 0 ? "" : clean.substring(slash + 1);
+                for (String[] volume : volumeEntries()) {
+                    if (volume[0].equals(label)) {
+                        File base = new File(volume[1]).getCanonicalFile();
+                        File target = rest.isEmpty() ? base
+                                : new File(base, rest).getCanonicalFile();
+                        if (!target.getPath().equals(base.getPath())
+                                && !target.getPath().startsWith(base.getPath() + File.separator)) {
+                            return null;
+                        }
+                        return target;
+                    }
+                }
+                return null;
+            }
+            File root = rootDir().getCanonicalFile();
+            File target = clean.isEmpty() ? root : new File(root, clean).getCanonicalFile();
+            if (!target.getPath().equals(root.getPath())
+                    && !target.getPath().startsWith(root.getPath() + File.separator)) {
+                return null;
+            }
+            return target;
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private String relativePath(File file) {
+        try {
+            String root = rootDir().getCanonicalPath();
+            String path = file.getCanonicalPath();
+            if (path.equals(root)) return "";
+            if (path.startsWith(root + File.separator)) {
+                return path.substring(root.length() + 1).replace(File.separator, "/");
+            }
+        } catch (IOException ignored) {
+        }
+        return "";
+    }
+
+    private String parentPath(String path) {
+        if (path == null) return "";
+        int slash = path.lastIndexOf('/');
+        return slash >= 0 ? path.substring(0, slash) : "";
+    }
+
+    private String sanitizeName(String name) {
+        if (name == null) return "";
+        String clean = name.replace("/", "").replace("\\", "").trim();
+        if (clean.equals(".") || clean.equals("..")) return "";
+        return clean.length() > 180 ? clean.substring(0, 180) : clean;
+    }
+
+    private boolean deleteRecursive(File file) {
+        if (file.isDirectory()) {
+            File[] children = file.listFiles();
+            if (children != null) {
+                for (File child : children) deleteRecursive(child);
+            }
+        }
+        return file.delete();
+    }
+
+    private void serveFile(OutputStream out, String relative, boolean download, String range)
+            throws IOException {
+        serveFile(out, relative, download, range, false);
+    }
+
+    private void serveFile(OutputStream out, String relative, boolean download, String range,
+                           boolean headOnly) throws IOException {
+        File file = resolve(relative);
+        if (file == null || !file.isFile()) {
+            send(out, 404, "text/html; charset=utf-8", "<h1>Arquivo não encontrado</h1>");
+            return;
+        }
+        long length = file.length();
+        long start = 0;
+        long end = length - 1;
+        boolean partial = false;
+        if (range != null && range.startsWith("bytes=")) {
+            try {
+                String spec = range.substring(6).trim();
+                int dash = spec.indexOf('-');
+                if (dash >= 0) {
+                    String s = spec.substring(0, dash).trim();
+                    String e = spec.substring(dash + 1).trim();
+                    if (!s.isEmpty()) start = Long.parseLong(s);
+                    if (!e.isEmpty()) end = Long.parseLong(e);
+                    if (start < 0) start = 0;
+                    if (end >= length) end = length - 1;
+                    partial = start <= end && length > 0;
+                }
+            } catch (Exception ignored) {
+                partial = false;
+                start = 0;
+                end = length - 1;
+            }
+        }
+        long count = length == 0 ? 0 : (end - start + 1);
+        StringBuilder headers = new StringBuilder();
+        headers.append(partial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n");
+        headers.append("Content-Type: ").append(mimeType(file.getName())).append("\r\n");
+        headers.append("Content-Length: ").append(count).append("\r\n");
+        headers.append("Accept-Ranges: bytes\r\n");
+        if (partial) {
+            headers.append("Content-Range: bytes ").append(start).append("-")
+                    .append(end).append("/").append(length).append("\r\n");
+        }
+        if (download) {
+            headers.append("Content-Disposition: attachment; filename*=UTF-8''")
+                    .append(urlEncode(file.getName())).append("\r\n");
+        }
+        headers.append("Connection: close\r\n\r\n");
+        out.write(headers.toString().getBytes(StandardCharsets.UTF_8));
+        if (headOnly) return;
+
+        FileInputStream fis = new FileInputStream(file);
+        long skipped = 0;
+        while (skipped < start) {
+            long n = fis.skip(start - skipped);
+            if (n <= 0) break;
+            skipped += n;
+        }
+        byte[] buffer = new byte[65536];
+        long remaining = count;
+        while (remaining > 0) {
+            int n = fis.read(buffer, 0, (int) Math.min(buffer.length, remaining));
+            if (n < 0) break;
+            out.write(buffer, 0, n);
+            remaining -= n;
+        }
+        fis.close();
+    }
+
+    private void serveZip(OutputStream out, String relative) throws IOException {
+        File dir = resolve(relative);
+        if (dir == null || !dir.isDirectory()) {
+            send(out, 404, "text/html; charset=utf-8", "<h1>Pasta não encontrada</h1>");
+            return;
+        }
+        String zipName = (dir.getName().isEmpty() ? "MeuAndroidNAS" : dir.getName()) + ".zip";
+        String headers = "HTTP/1.1 200 OK\r\n"
+                + "Content-Type: application/zip\r\n"
+                + "Content-Disposition: attachment; filename*=UTF-8''" + urlEncode(zipName) + "\r\n"
+                + "Connection: close\r\n\r\n";
+        out.write(headers.getBytes(StandardCharsets.UTF_8));
+        ZipOutputStream zip = new ZipOutputStream(out);
+        addToZip(zip, dir, dir.getName(), relative == null ? "" : relative);
+        zip.finish();
+        zip.flush();
+    }
+
+    private void addToZip(ZipOutputStream zip, File file, String entryName, String rel) throws IOException {
+        if (isProtectedRel(rel)) return;
+        if (file.isDirectory()) {
+            File[] children = file.listFiles();
+            if (children == null || children.length == 0) {
+                zip.putNextEntry(new ZipEntry(entryName + "/"));
+                zip.closeEntry();
+                return;
+            }
+            for (File child : children) {
+                addToZip(zip, child, entryName + "/" + child.getName(), rel.isEmpty() ? child.getName() : rel + "/" + child.getName());
+            }
+        } else {
+            zip.putNextEntry(new ZipEntry(entryName));
+            FileInputStream fis = new FileInputStream(file);
+            byte[] buffer = new byte[65536];
+            int n;
+            while ((n = fis.read(buffer)) > 0) {
+                zip.write(buffer, 0, n);
+            }
+            fis.close();
+            zip.closeEntry();
+        }
+    }
+
+    private String mimeType(String name) {
+        String lower = name.toLowerCase(Locale.US);
+        if (lower.endsWith(".html")) return "text/html; charset=utf-8";
+        if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".log")) return "text/plain; charset=utf-8";
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+        if (lower.endsWith(".png")) return "image/png";
+        if (lower.endsWith(".gif")) return "image/gif";
+        if (lower.endsWith(".webp")) return "image/webp";
+        if (lower.endsWith(".mp4")) return "video/mp4";
+        if (lower.endsWith(".mkv")) return "video/x-matroska";
+        if (lower.endsWith(".webm")) return "video/webm";
+        if (lower.endsWith(".mp3")) return "audio/mpeg";
+        if (lower.endsWith(".ogg")) return "audio/ogg";
+        if (lower.endsWith(".wav")) return "audio/wav";
+        if (lower.endsWith(".pdf")) return "application/pdf";
+        if (lower.endsWith(".zip")) return "application/zip";
+        if (lower.endsWith(".apk")) return "application/vnd.android.package-archive";
+        if (lower.endsWith(".json")) return "application/json; charset=utf-8";
+        return "application/octet-stream";
+    }
+
+    private String formatSize(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        String[] units = {"KB", "MB", "GB", "TB"};
+        double value = bytes;
+        int unit = -1;
+        while (value >= 1024 && unit < units.length - 1) {
+            value /= 1024;
+            unit++;
+        }
+        return String.format(Locale.forLanguageTag("pt-BR"), "%.1f %s", value, units[unit]);
+    }
+
+    private String iconFor(File file) {
+        if (file.isDirectory()) return "📁";
+        String lower = file.getName().toLowerCase(Locale.US);
+        if (lower.matches(".*\\.(jpg|jpeg|png|gif|webp|bmp)$")) return "🖼️";
+        if (lower.matches(".*\\.(mp4|mkv|webm|avi|mov)$")) return "🎬";
+        if (lower.matches(".*\\.(mp3|ogg|wav|flac|m4a)$")) return "🎵";
+        if (lower.endsWith(".pdf")) return "📕";
+        if (lower.matches(".*\\.(zip|rar|7z|tar|gz)$")) return "🗜️";
+        if (lower.endsWith(".apk")) return "🤖";
+        if (lower.matches(".*\\.(doc|docx|txt|md|odt)$")) return "📄";
+        return "📦";
+    }
+
+    // ---------- WebDAV (Explorador de Arquivos do Windows) ----------
+    private boolean davAuthed(Map<String, String> headers) {
+        String auth = headers.getOrDefault("authorization", "");
+        if (!auth.toLowerCase(Locale.US).startsWith("basic ")) return false;
+        try {
+            String decoded = new String(android.util.Base64.decode(
+                    auth.substring(6).trim(), android.util.Base64.DEFAULT), StandardCharsets.UTF_8);
+            int colon = decoded.indexOf(':');
+            if (colon < 0) return false;
+            String password = decoded.substring(colon + 1);
+            if (pin(this).equals(password)) return true;
+            String folder = folderForPassword(password);
+            if (folder != null) {
+                UNLOCKED.get().add(folder);
+                return true;
+            }
+            return false;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void handleDav(BufferedInputStream in, OutputStream out, String method,
+                           String path, Map<String, String> headers, long contentLength)
+            throws IOException {
+        if (!davAuthed(headers)) {
+            drain(in, contentLength);
+            String resp = "HTTP/1.1 401 Unauthorized\r\n"
+                    + "WWW-Authenticate: Basic realm=\"Meu Android NAS\"\r\n"
+                    + "Content-Length: 0\r\nConnection: close\r\n\r\n";
+            out.write(resp.getBytes(StandardCharsets.UTF_8));
+            return;
+        }
+        String rel = path.equals("/dav") ? "" : path.substring(5);
+        try {
+            rel = URLDecoder.decode(rel, "UTF-8");
+        } catch (Exception ignored) {
+        }
+        while (rel.startsWith("/")) rel = rel.substring(1);
+        File target = resolve(rel);
+
+        if ("OPTIONS".equals(method)) {
+            drain(in, contentLength);
+            String resp = "HTTP/1.1 200 OK\r\n"
+                    + "DAV: 1, 2\r\n"
+                    + "Allow: OPTIONS, PROPFIND, GET, HEAD, PUT, DELETE, MKCOL, MOVE\r\n"
+                    + "Content-Length: 0\r\nConnection: close\r\n\r\n";
+            out.write(resp.getBytes(StandardCharsets.UTF_8));
+        } else if ("PROPFIND".equals(method)) {
+            drain(in, contentLength);
+            if (target == null || !target.exists()) {
+                send(out, 404, "text/plain; charset=utf-8", "Não encontrado");
+                return;
+            }
+            int depth = "0".equals(headers.getOrDefault("depth", "1")) ? 0 : 1;
+            StringBuilder xml = new StringBuilder();
+            xml.append("<?xml version=\"1.0\" encoding=\"utf-8\"?>")
+                    .append("<D:multistatus xmlns:D=\"DAV:\">");
+            appendDavEntry(xml, target, rel);
+            if (depth == 1 && isAllMode() && rel.isEmpty()) {
+                for (String[] volume : volumeEntries()) {
+                    appendDavEntry(xml, new File(volume[1]), volume[0]);
+                }
+            } else if (depth == 1 && target.isDirectory()) {
+                File[] children = target.listFiles();
+                if (children != null) {
+                    Arrays.sort(children, new Comparator<File>() {
+                        @Override
+                        public int compare(File a, File b) {
+                            return a.getName().compareToIgnoreCase(b.getName());
+                        }
+                    });
+                    for (File child : children) {
+                        String childRel = rel.isEmpty() ? child.getName() : rel + "/" + child.getName();
+                        appendDavEntry(xml, child, childRel);
+                    }
+                }
+            }
+            xml.append("</D:multistatus>");
+            byte[] bytes = xml.toString().getBytes(StandardCharsets.UTF_8);
+            String resp = "HTTP/1.1 207 Multi-Status\r\n"
+                    + "Content-Type: application/xml; charset=utf-8\r\n"
+                    + "Content-Length: " + bytes.length + "\r\nConnection: close\r\n\r\n";
+            out.write(resp.getBytes(StandardCharsets.UTF_8));
+            out.write(bytes);
+        } else if ("GET".equals(method) || "HEAD".equals(method)) {
+            drain(in, contentLength);
+            if (target != null && target.isDirectory()) {
+                sendRedirect(out, "/arquivos?path=" + urlEncode(rel), null);
+            } else {
+                serveFile(out, rel, false, headers.get("range"), "HEAD".equals(method));
+            }
+        } else if ("PUT".equals(method)) {
+            if (target == null || target.isDirectory()) {
+                drain(in, contentLength);
+                send(out, 409, "text/plain; charset=utf-8", "Destino inválido");
+                return;
+            }
+            boolean existed = target.exists();
+            File parent = target.getParentFile();
+            if (parent != null && !parent.exists()) parent.mkdirs();
+            FileOutputStream fos = new FileOutputStream(target);
+            byte[] buffer = new byte[65536];
+            long remaining = contentLength;
+            while (remaining > 0) {
+                int n = in.read(buffer, 0, (int) Math.min(buffer.length, remaining));
+                if (n < 0) break;
+                fos.write(buffer, 0, n);
+                remaining -= n;
+            }
+            fos.flush();
+            fos.close();
+            String resp = "HTTP/1.1 " + (existed ? "204 No Content" : "201 Created")
+                    + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            out.write(resp.getBytes(StandardCharsets.UTF_8));
+        } else if ("DELETE".equals(method)) {
+            drain(in, contentLength);
+            if (target == null || !target.exists() || rel.isEmpty()) {
+                send(out, 404, "text/plain; charset=utf-8", "Não encontrado");
+            } else {
+                deleteRecursive(target);
+                String resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                out.write(resp.getBytes(StandardCharsets.UTF_8));
+            }
+        } else if ("MKCOL".equals(method)) {
+            drain(in, contentLength);
+            if (target == null) {
+                send(out, 409, "text/plain; charset=utf-8", "Destino inválido");
+            } else if (target.exists()) {
+                send(out, 405, "text/plain; charset=utf-8", "Já existe");
+            } else {
+                target.mkdirs();
+                String resp = "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                out.write(resp.getBytes(StandardCharsets.UTF_8));
+            }
+        } else if ("MOVE".equals(method)) {
+            drain(in, contentLength);
+            String destination = headers.getOrDefault("destination", "");
+            int davIndex = destination.indexOf("/dav");
+            String destRel = davIndex >= 0 ? destination.substring(davIndex + 4) : "";
+            try {
+                destRel = URLDecoder.decode(destRel, "UTF-8");
+            } catch (Exception ignored) {
+            }
+            while (destRel.startsWith("/")) destRel = destRel.substring(1);
+            File dest = resolve(destRel);
+            if (target == null || !target.exists() || dest == null || destRel.isEmpty()) {
+                send(out, 409, "text/plain; charset=utf-8", "Origem ou destino inválido");
+            } else {
+                boolean existed = dest.exists();
+                if (existed) deleteRecursive(dest);
+                File parent = dest.getParentFile();
+                if (parent != null && !parent.exists()) parent.mkdirs();
+                boolean ok = target.renameTo(dest);
+                String resp = "HTTP/1.1 " + (ok ? (existed ? "204 No Content" : "201 Created")
+                        : "500 Internal Server Error")
+                        + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                out.write(resp.getBytes(StandardCharsets.UTF_8));
+            }
+        } else {
+            drain(in, contentLength);
+            send(out, 405, "text/plain; charset=utf-8", "Método não suportado");
+        }
+    }
+
+    private void appendDavEntry(StringBuilder xml, File file, String rel) {
+        String href = "/dav" + (rel.isEmpty() ? "/" : "/" + encodePath(rel)
+                + (file.isDirectory() ? "/" : ""));
+        String name = rel.isEmpty() ? "Meu Android NAS" : file.getName();
+        SimpleDateFormat httpDate = new SimpleDateFormat(
+                "EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US);
+        httpDate.setTimeZone(java.util.TimeZone.getTimeZone("GMT"));
+        xml.append("<D:response><D:href>").append(escapeXml(href)).append("</D:href>")
+                .append("<D:propstat><D:prop>")
+                .append("<D:displayname>").append(escapeXml(name)).append("</D:displayname>");
+        if (file.isDirectory()) {
+            xml.append("<D:resourcetype><D:collection/></D:resourcetype>");
+        } else {
+            xml.append("<D:resourcetype/>")
+                    .append("<D:getcontentlength>").append(file.length()).append("</D:getcontentlength>")
+                    .append("<D:getcontenttype>").append(escapeXml(mimeType(file.getName())))
+                    .append("</D:getcontenttype>");
+        }
+        xml.append("<D:getlastmodified>").append(httpDate.format(new Date(file.lastModified())))
+                .append("</D:getlastmodified>")
+                .append("</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>");
+    }
+
+    private String encodePath(String rel) {
+        String[] segments = rel.split("/");
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < segments.length; i++) {
+            if (i > 0) sb.append("/");
+            sb.append(urlEncode(segments[i]));
+        }
+        return sb.toString();
+    }
+
+    private String escapeXml(String value) {
+        return escapeHtml(value);
+    }
+
+    // ---------- Páginas ----------
+    // ---------- Páginas ----------
+    private static final String[] PALETTE = {
+            "#FFFFFF", "#E7E4FB", "#DCEBFD", "#FDEBD3",
+            "#DDF3E4", "#FDE3EC", "#E0F2F1", "#FFF3C4"
+    };
+
+    private String folderColor(String path) {
+        try {
+            String raw = getSharedPreferences(NAS_PREFS, Context.MODE_PRIVATE)
+                    .getString("cores", "{}");
+            JSONObject cores = new JSONObject(raw == null ? "{}" : raw);
+            String cor = cores.optString(path, "");
+            for (String c : PALETTE) {
+                if (c.equalsIgnoreCase(cor)) return c;
+            }
+        } catch (Exception ignored) {
+        }
+        return "#FFFFFF";
+    }
+
+    private void saveFolderColor(String path, String color) {
+        boolean valid = false;
+        for (String c : PALETTE) {
+            if (c.equalsIgnoreCase(color)) valid = true;
+        }
+        if (!valid) return;
+        try {
+            SharedPreferences prefs = getSharedPreferences(NAS_PREFS, Context.MODE_PRIVATE);
+            JSONObject cores = new JSONObject(prefs.getString("cores", "{}"));
+            cores.put(path, color.toUpperCase(Locale.US));
+            prefs.edit().putString("cores", cores.toString()).apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private String style() {
+        return "*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#EEF0F6;color:#181C28}"
+                + "a{color:#3B5BDB;text-decoration:none}a:hover{text-decoration:underline}"
+                + ".layout{display:flex;gap:20px;max-width:1280px;margin:0 auto;padding:20px;align-items:flex-start}"
+                + "aside{width:232px;flex:0 0 232px;background:#fff;border-radius:20px;padding:22px 18px;position:sticky;top:20px;box-shadow:0 2px 14px rgba(20,24,40,.06)}"
+                + ".logo{font-size:19px;font-weight:800;margin-bottom:22px;display:flex;align-items:center;gap:10px}"
+                + ".logo img{width:38px;height:38px;border-radius:10px}"
+                + ".grade-arquivos{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:16px}"
+                + ".arquivo{background:#fff;border-radius:18px;overflow:hidden;box-shadow:0 2px 10px rgba(20,24,40,.05);display:flex;flex-direction:column}"
+                + ".previa{height:130px;background:#F1F3F9;display:flex;align-items:center;justify-content:center;font-size:44px;overflow:hidden}"
+                + ".previa img,.previa video{width:100%;height:100%;object-fit:cover;display:block}"
+                + ".arquivo .info{padding:12px 14px;display:flex;flex-direction:column;gap:4px;flex:1}"
+                + "@media (max-width:760px){.grade-arquivos{grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px}.previa{height:104px}}"
+                + ".nav a{display:block;padding:10px 12px;border-radius:12px;color:#333A4D;font-weight:600;margin-bottom:4px}"
+                + ".nav a.ativo{background:#EEF2FF;color:#181C28}"
+                + ".nav a:hover{background:#F3F5FB;text-decoration:none}"
+                + ".lado-meta{color:#7A8499;font-size:13px;line-height:1.55;margin-top:20px}"
+                + "main{flex:1;min-width:0}"
+                + "h1{font-size:clamp(26px,4vw,36px);margin:4px 0 6px}"
+                + "h2{font-size:20px;margin:28px 0 12px}h2 .qtd{color:#7A8499;font-weight:600;font-size:15px}"
+                + ".meta{color:#7A8499;line-height:1.55}.erro{color:#C2410C;font-weight:700}"
+                + ".busca{width:100%;border:1px solid #DFE3EE;border-radius:14px;background:#fff;padding:13px 16px;font:inherit;margin:14px 0 4px}"
+                + ".trilha{margin:12px 0;font-size:16px;overflow-wrap:anywhere}"
+                + ".cartao{background:#fff;border-radius:20px;padding:20px;margin-top:16px;box-shadow:0 2px 14px rgba(20,24,40,.06)}"
+                + "label{display:block;font-weight:700;margin-bottom:8px}"
+                + "input,textarea{width:100%;border:1px solid #DFE3EE;border-radius:12px;background:#F8F9FC;color:#181C28;padding:12px 14px;font:inherit;margin-bottom:14px}"
+                + "textarea{min-height:110px;resize:vertical}"
+                + "button,.botao{border:0;border-radius:12px;padding:10px 15px;background:#3B5BDB;color:#fff;font:inherit;font-weight:700;cursor:pointer;display:inline-block;font-size:14px}"
+                + ".botao.secundario,button.secundario{background:#EDF0F7;color:#333A4D}"
+                + ".botao.perigo,button.perigo{background:#FDECEC;color:#B42318}"
+                + ".grade{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:16px}"
+                + ".pasta{border-radius:6px 20px 20px 20px;padding:20px;position:relative;min-height:150px;display:flex;flex-direction:column}"
+                + ".pasta:before{content:'';position:absolute;top:-12px;left:0;width:46%;height:14px;background:inherit;border-radius:12px 16px 0 0;filter:brightness(.97)}"
+                + ".pasta .nome{font-weight:700;font-size:17px;overflow-wrap:anywhere;color:#181C28}"
+                + ".pasta .itens{color:#5F6B82;font-size:14px;margin-top:auto;padding-top:14px}"
+                + ".acoes{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}.acoes form{margin:0}"
+                + ".acoes .botao,.acoes button{padding:8px 11px;font-size:13px}"
+                + ".cores{display:flex;gap:6px;margin-top:12px}.cores form{margin:0}"
+                + ".cor{width:22px;height:22px;border-radius:50%;border:2px solid rgba(0,0,0,.12);padding:0;cursor:pointer}"
+                + ".linha{display:flex;align-items:center;gap:12px;background:#fff;border-radius:16px;padding:14px 16px;margin-bottom:10px;box-shadow:0 2px 10px rgba(20,24,40,.05)}"
+                + ".linha .nome{flex:1;min-width:0;overflow-wrap:anywhere;font-weight:600}"
+                + ".barra{height:12px;background:#E4E8F2;border-radius:999px;overflow:hidden;margin-top:10px;display:none}"
+                + ".barra>div{height:100%;width:0;background:#3B5BDB;transition:width .2s}"
+                + ".centro{max-width:440px;margin:8vh auto;padding:0 16px}"
+                + "@media (max-width:760px){.layout{flex-direction:column;padding:14px;gap:14px}"
+                + "aside{width:100%;flex:none;position:static;padding:16px}.logo{margin-bottom:10px}"
+                + ".nav{display:flex;gap:8px}.nav a{flex:1;text-align:center}.lado-meta{display:none}.lado-meta.bateria{display:block;margin-top:10px}"
+                + ".grade{grid-template-columns:repeat(auto-fill,minmax(152px,1fr));gap:12px}"
+                + ".linha{flex-wrap:wrap}}";
+    }
+
+    private String layoutStart(String title, String active) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("<!doctype html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\">")
+                .append("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
+                .append("<title>").append(escapeHtml(title)).append(" · Meu Android NAS</title>")
+                .append("<style>").append(style()).append("</style></head><body>")
+                .append("<div class=\"layout\"><aside>")
+                .append("<div class=\"logo\"><img src=\"/icone.png\" alt=\"\">Meu Android NAS</div>")
+                .append("<nav class=\"nav\">")
+                .append("<a href=\"/arquivos\"").append("arquivos".equals(active) ? " class=\"ativo\"" : "")
+                .append(">📁 Arquivos</a>")
+                .append("<a href=\"/mural\"").append("mural".equals(active) ? " class=\"ativo\"" : "")
+                .append(">💬 Mural</a></nav>");
+        try {
+            StatFs stat = new StatFs(rootDir().getPath());
+            long total = stat.getTotalBytes();
+            long free = stat.getAvailableBytes();
+            sb.append("<p class=\"lado-meta\">Armazenamento do Dispositivo Android<br>")
+                    .append(formatSize(total - free)).append(" usados de ").append(formatSize(total))
+                    .append("<br>").append(formatSize(free)).append(" livres</p>");
+        } catch (Exception ignored) {
+        }
+        sb.append(batteryHtml());
+        sb.append("<p class=\"lado-meta\">By @thianmatos</p></aside><main>");
+        return sb.toString();
+    }
+
+    private String layoutEnd() {
+        return "</main></div></body></html>";
+    }
+
+    private String batteryHtml() {
+        try {
+            Intent battery = registerReceiver(null,
+                    new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (battery == null) return "";
+            int level = battery.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1);
+            int scale = battery.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100);
+            int status = battery.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1);
+            if (level < 0 || scale <= 0) return "";
+            int percent = Math.round(level * 100f / scale);
+            boolean charging = status == android.os.BatteryManager.BATTERY_STATUS_CHARGING
+                    || status == android.os.BatteryManager.BATTERY_STATUS_FULL;
+            String barColor = percent <= 20 && !charging ? "#D97706" : "#43C93F";
+            return "<p class=\"lado-meta bateria\">"
+                    + (charging ? "🔌 " : "🔋 ")
+                    + "Bateria do Dispositivo Android<br><strong>" + percent + "%</strong>"
+                    + (charging ? " · carregando" : "")
+                    + "<span style=\"display:block;height:8px;background:#E4E8F2;border-radius:999px;"
+                    + "overflow:hidden;margin-top:6px\"><span style=\"display:block;height:100%;width:"
+                    + percent + "%;background:" + barColor + "\"></span></span></p>";
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private String loginHtml(String error) {
+        return "<!doctype html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\">"
+                + "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+                + "<title>Meu Android NAS</title><style>" + style() + "</style></head><body>"
+                + "<div class=\"centro\"><div class=\"cartao\">"
+                + "<img src=\"/icone.png\" alt=\"\" style=\"width:84px;height:84px;border-radius:20px\">"
+                + "<h1>Meu Android NAS</h1>"
+                + "<p class=\"meta\">Digite o PIN de 4 números que aparece no app "
+                + "<strong>Meu Android NAS</strong> no Dispositivo Android para acessar os arquivos "
+                + "deste Dispositivo.</p>"
+                + (error.isEmpty() ? "" : "<p class=\"erro\">" + escapeHtml(error) + "</p>")
+                + "<form method=\"post\" action=\"/login\">"
+                + "<label for=\"pin\">Senha de acesso</label>"
+                + "<input id=\"pin\" name=\"pin\" type=\"password\" autocomplete=\"current-password\" "
+                + "placeholder=\"••••\" required autofocus>"
+                + "<button type=\"submit\">Entrar</button></form>"
+                + "<p class=\"meta\" style=\"margin-top:16px\">Só quer deixar um recado? "
+                + "<a href=\"/mural\">Abrir o mural</a></p>"
+                + "<p class=\"meta\">By @thianmatos</p>"
+                + "</div></div></body></html>";
+    }
+
+    private String filesHtml(String relative) {
+        if (isAllMode() && (relative == null || relative.isEmpty())) {
+            return volumesHtml();
+        }
+        String protectedFolder = protectedFolderFor(relative);
+        if (protectedFolder != null && !UNLOCKED.get().contains(protectedFolder)) {
+            return unlockHtml(relative, "");
+        }
+        File dir = resolve(relative);
+        StringBuilder html = new StringBuilder();
+        html.append(layoutStart("Arquivos", "arquivos"));
+        html.append("<h1>Arquivos</h1>")
+                .append("<p class=\"meta\">Arquivos do Dispositivo Android, acessíveis neste Dispositivo.</p>")
+                .append("<input class=\"busca\" id=\"busca\" type=\"search\" placeholder=\"Buscar nesta pasta…\">");
+
+        if (!hasFileAccess(this)) {
+            html.append("<div class=\"cartao\"><p class=\"erro\">O app ainda não tem permissão para ver os arquivos.</p>")
+                    .append("<p class=\"meta\">No Dispositivo Android, abra o app <strong>Meu Android NAS</strong> e toque em ")
+                    .append("<strong>“Permitir acesso aos arquivos”</strong>. Depois recarregue esta página.</p></div>");
+        }
+
+        if (dir == null || !dir.isDirectory()) {
+            html.append("<div class=\"cartao\"><p class=\"erro\">Pasta não encontrada ou sem acesso.</p>")
+                    .append("<p><a href=\"/arquivos\">Voltar para a pasta principal</a></p></div>")
+                    .append(layoutEnd());
+            return html.toString();
+        }
+
+        String rel = relative == null ? "" : relative.replace("\\", "/");
+        while (rel.startsWith("/")) rel = rel.substring(1);
+        while (rel.endsWith("/") && !rel.isEmpty()) rel = rel.substring(0, rel.length() - 1);
+
+        html.append("<nav class=\"trilha\">🏠 <a href=\"/arquivos\">Dispositivo Android</a>");
+        if (!rel.isEmpty()) {
+            String[] crumbs = rel.split("/");
+            StringBuilder acc = new StringBuilder();
+            for (String crumb : crumbs) {
+                if (acc.length() > 0) acc.append("/");
+                acc.append(crumb);
+                html.append(" / <a href=\"/arquivos?path=").append(urlEncode(acc.toString()))
+                        .append("\">").append(escapeHtml(crumb)).append("</a>");
+            }
+        }
+        html.append("</nav>");
+
+        html.append("<div class=\"cartao\"><label for=\"arquivos\">Enviar arquivos para esta pasta</label>")
+                .append("<input id=\"arquivos\" type=\"file\" multiple>")
+                .append("<button id=\"enviar\" type=\"button\">Enviar</button>")
+                .append("<div class=\"barra\" id=\"barra\"><div id=\"progresso\"></div></div>")
+                .append("<p class=\"meta\" id=\"status\"></p>")
+                .append("<form method=\"post\" action=\"/nova-pasta\" style=\"margin-top:14px\">")
+                .append("<input type=\"hidden\" name=\"path\" value=\"").append(escapeHtml(rel)).append("\">")
+                .append("<label for=\"nova\">Nova pasta</label>")
+                .append("<input id=\"nova\" name=\"nome\" maxlength=\"80\" placeholder=\"Nome da pasta\">")
+                .append("<button class=\"secundario\" type=\"submit\">Criar pasta</button></form></div>");
+
+        File[] children = dir.listFiles();
+        List<File> folders = new ArrayList<>();
+        List<File> files = new ArrayList<>();
+        if (children != null) {
+            for (File child : children) {
+                if (child.isDirectory()) folders.add(child);
+                else files.add(child);
+            }
+        }
+        Comparator<File> byName = new Comparator<File>() {
+            @Override
+            public int compare(File a, File b) {
+                return a.getName().compareToIgnoreCase(b.getName());
+            }
+        };
+        Collections.sort(folders, byName);
+        Collections.sort(files, byName);
+        SimpleDateFormat dateFormat = new SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.forLanguageTag("pt-BR"));
+
+        if (children == null) {
+            html.append("<div class=\"cartao\"><p class=\"erro\">O Android não deixou ver o conteúdo desta pasta. ")
+                    .append("Confira no Dispositivo Android se o app tem a permissão ")
+                    .append("“Acesso a todos os arquivos”.</p></div>");
+        }
+
+        html.append("<h2>Pastas <span class=\"qtd\">").append(folders.size()).append("</span></h2>");
+        if (!rel.isEmpty()) {
+            html.append("<p><a class=\"botao secundario\" href=\"/arquivos?path=")
+                    .append(urlEncode(parentPath(rel))).append("\">↩️ Voltar</a></p>");
+        }
+        if (folders.isEmpty()) {
+            html.append("<p class=\"meta\">Nenhuma pasta aqui.</p>");
+        } else {
+            html.append("<div class=\"grade\">");
+            for (File folder : folders) {
+                String itemRel = rel.isEmpty() ? folder.getName() : rel + "/" + folder.getName();
+                File[] inside = folder.listFiles();
+                int count = inside == null ? 0 : inside.length;
+                String countLabel = count == 0 ? "Pasta vazia"
+                        : count == 1 ? "1 item" : count + " itens";
+                html.append("<article class=\"pasta\" data-nome=\"")
+                        .append(escapeHtml(folder.getName().toLowerCase(Locale.US)))
+                        .append("\" style=\"background:").append(folderColor(itemRel)).append("\">")
+                        .append("<a class=\"nome\" href=\"/arquivos?path=").append(urlEncode(itemRel))
+                        .append("\">📁 ").append(escapeHtml(folder.getName())).append("</a>")
+                        .append("<div class=\"cores\" title=\"Cor da pasta\">");
+                for (String cor : PALETTE) {
+                    html.append("<form method=\"post\" action=\"/cor-pasta\">")
+                            .append("<input type=\"hidden\" name=\"path\" value=\"").append(escapeHtml(itemRel)).append("\">")
+                            .append("<input type=\"hidden\" name=\"voltar\" value=\"").append(escapeHtml(rel)).append("\">")
+                            .append("<input type=\"hidden\" name=\"cor\" value=\"").append(cor).append("\">")
+                            .append("<button class=\"cor\" type=\"submit\" style=\"background:").append(cor)
+                            .append("\" aria-label=\"Mudar cor\"></button></form>");
+                }
+                html.append("</div>")
+                        .append("<div class=\"itens\">").append(countLabel).append("</div>")
+                        .append("<div class=\"acoes\">")
+                        .append("<a class=\"botao\" href=\"/arquivos?path=").append(urlEncode(itemRel)).append("\">Abrir</a>")
+                        .append("<a class=\"botao secundario\" href=\"/baixar-pasta?path=")
+                        .append(urlEncode(itemRel)).append("\">Baixar .zip</a>")
+                        .append(deleteForm(itemRel, folder.getName()))
+                        .append("</div></article>");
+            }
+            html.append("</div>");
+        }
+
+        html.append("<h2>Arquivos <span class=\"qtd\">").append(files.size()).append("</span></h2>");
+        if (files.isEmpty()) {
+            html.append("<p class=\"meta\">Nenhum arquivo aqui.</p>");
+        }
+        if (!files.isEmpty()) {
+            html.append("<div class=\"grade-arquivos\">");
+            for (File file : files) {
+                String itemRel = rel.isEmpty() ? file.getName() : rel + "/" + file.getName();
+                String mime = mimeType(file.getName());
+                html.append("<article class=\"arquivo\" data-nome=\"")
+                        .append(escapeHtml(file.getName().toLowerCase(Locale.US))).append("\">")
+                        .append("<a class=\"previa\" href=\"/abrir?path=").append(urlEncode(itemRel)).append("\">");
+                if (mime.startsWith("image/")) {
+                    html.append("<img loading=\"lazy\" src=\"/ver?path=").append(urlEncode(itemRel))
+                            .append("\" alt=\"\">");
+                } else if (mime.startsWith("video/")) {
+                    html.append("<video preload=\"metadata\" muted playsinline src=\"/ver?path=")
+                            .append(urlEncode(itemRel)).append("#t=0.1\"></video>");
+                } else {
+                    html.append(iconFor(file));
+                }
+                html.append("</a><div class=\"info\">")
+                        .append("<a class=\"nome\" href=\"/abrir?path=").append(urlEncode(itemRel)).append("\">")
+                        .append(escapeHtml(file.getName())).append("</a>")
+                        .append("<span class=\"meta\">").append(formatSize(file.length())).append(" · ")
+                        .append(dateFormat.format(new Date(file.lastModified()))).append("</span>")
+                        .append("<span class=\"acoes\">")
+                        .append("<a class=\"botao\" href=\"/abrir?path=").append(urlEncode(itemRel)).append("\">Abrir</a>")
+                        .append("<a class=\"botao secundario\" href=\"/baixar?path=")
+                        .append(urlEncode(itemRel)).append("\">Baixar</a>")
+                        .append(deleteForm(itemRel, file.getName()))
+                        .append("</span></div></article>");
+            }
+            html.append("</div>");
+        }
+
+        html.append("<script>")
+                .append("const pasta=").append(JSONObject.quote(rel)).append(";")
+                .append("document.getElementById('busca').addEventListener('input',e=>{")
+                .append("const q=e.target.value.toLowerCase();")
+                .append("document.querySelectorAll('[data-nome]').forEach(el=>{")
+                .append("el.style.display=el.dataset.nome.includes(q)?'':'none';});});")
+                .append("document.getElementById('enviar').onclick=async()=>{")
+                .append("const input=document.getElementById('arquivos');")
+                .append("const status=document.getElementById('status');")
+                .append("const barra=document.getElementById('barra');")
+                .append("const progresso=document.getElementById('progresso');")
+                .append("if(!input.files.length){status.textContent='Escolha pelo menos um arquivo.';return;}")
+                .append("barra.style.display='block';")
+                .append("for(let i=0;i<input.files.length;i++){const f=input.files[i];")
+                .append("status.textContent='Enviando '+(i+1)+' de '+input.files.length+': '+f.name;")
+                .append("await new Promise((resolve,reject)=>{const xhr=new XMLHttpRequest();")
+                .append("xhr.open('POST','/upload?path='+encodeURIComponent(pasta)+'&nome='+encodeURIComponent(f.name));")
+                .append("xhr.upload.onprogress=e=>{if(e.lengthComputable)progresso.style.width=(e.loaded/e.total*100)+'%';};")
+                .append("xhr.onload=()=>xhr.status===200?resolve():reject(new Error(xhr.responseText));")
+                .append("xhr.onerror=()=>reject(new Error('falha de rede'));")
+                .append("xhr.send(f);});}")
+                .append("status.textContent='Pronto! Recarregando…';location.reload();};")
+                .append("</script>");
+        html.append(layoutEnd());
+        return html.toString();
+    }
+
+    private void serveIcon(OutputStream out) throws IOException {
+        int id = getResources().getIdentifier("splash_icon", "drawable", getPackageName());
+        if (id == 0) {
+            send(out, 404, "text/plain; charset=utf-8", "Sem ícone");
+            return;
+        }
+        java.io.InputStream raw = getResources().openRawResource(id);
+        java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
+        byte[] chunk = new byte[8192];
+        int n;
+        while ((n = raw.read(chunk)) >= 0) buffer.write(chunk, 0, n);
+        raw.close();
+        byte[] bytes = buffer.toByteArray();
+        String headers = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n"
+                + "Content-Length: " + bytes.length + "\r\n"
+                + "Cache-Control: public, max-age=86400\r\nConnection: close\r\n\r\n";
+        out.write(headers.getBytes(StandardCharsets.UTF_8));
+        out.write(bytes);
+    }
+
+    private String viewerHtml(String rel, File file, String mime) {
+        String src = "/ver?path=" + urlEncode(rel);
+        String parent = parentPath(rel);
+        StringBuilder media = new StringBuilder();
+        if (mime.startsWith("image/")) {
+            media.append("<div class=\"palco\" id=\"palco\"><img id=\"midia\" src=\"")
+                    .append(src).append("\" alt=\"\"></div>")
+                    .append("<p class=\"meta\" style=\"text-align:center\">Toque na foto para ampliar ou voltar ao tamanho da tela. ")
+                    .append("Também dá pra usar a pinça com dois dedos.</p>");
+        } else if (mime.startsWith("video/")) {
+            media.append("<div class=\"palco\"><video id=\"midia\" controls playsinline src=\"")
+                    .append(src).append("\"></video></div>");
+        } else {
+            media.append("<div class=\"palco\"><audio controls style=\"width:100%\" src=\"")
+                    .append(src).append("\"></audio></div>");
+        }
+        return layoutStart(file.getName(), "arquivos")
+                + "<p><a class=\"botao secundario\" href=\"/arquivos?path=" + urlEncode(parent)
+                + "\">↩️ Voltar</a> <a class=\"botao\" href=\"/baixar?path=" + urlEncode(rel)
+                + "\">Baixar</a></p>"
+                + "<h1 style=\"font-size:clamp(20px,3vw,28px);overflow-wrap:anywhere\">"
+                + escapeHtml(file.getName()) + "</h1>"
+                + "<style>.palco{background:#111;border-radius:18px;overflow:auto;text-align:center;"
+                + "max-height:calc(100dvh - 230px);display:flex;align-items:center;justify-content:center}"
+                + ".palco img,.palco video{max-width:100%;max-height:calc(100dvh - 230px);"
+                + "width:auto;height:auto;object-fit:contain;display:block;margin:auto}"
+                + ".palco.ampliado{display:block;max-height:calc(100dvh - 230px)}"
+                + ".palco.ampliado img{max-width:none;max-height:none;cursor:zoom-out}"
+                + ".palco img{cursor:zoom-in}</style>"
+                + media.toString()
+                + "<script>const palco=document.getElementById('palco');"
+                + "const midia=document.getElementById('midia');"
+                + "if(palco&&midia&&midia.tagName==='IMG'){midia.addEventListener('click',()=>{"
+                + "palco.classList.toggle('ampliado');});}</script>"
+                + layoutEnd();
+    }
+
+    private String deleteForm(String itemRel, String name) {
+        return "<form method=\"post\" action=\"/excluir\" onsubmit=\"return confirm('Excluir "
+                + escapeHtml(name).replace("'", "\\'")
+                + " do Dispositivo Android?')\">"
+                + "<input type=\"hidden\" name=\"path\" value=\"" + escapeHtml(itemRel) + "\">"
+                + "<button class=\"perigo\" type=\"submit\">Excluir</button></form>";
+    }
+
+    private String pageHtml() {
+        JSONArray messages = loadMessages();
+        StringBuilder mural = new StringBuilder();
+        if (messages.length() == 0) {
+            mural.append("<p class=\"meta\">Nenhuma mensagem ainda. Seja o primeiro!</p>");
+        } else {
+            List<JSONObject> items = new ArrayList<>();
+            for (int i = 0; i < messages.length(); i++) {
+                JSONObject item = messages.optJSONObject(i);
+                if (item != null) items.add(item);
+            }
+            Collections.reverse(items);
+            for (JSONObject item : items) {
+                mural.append("<article class=\"cartao\"><strong>")
+                        .append(escapeHtml(item.optString("nome")))
+                        .append("</strong><p>")
+                        .append(escapeHtml(item.optString("mensagem")))
+                        .append("</p><span class=\"meta\">")
+                        .append(escapeHtml(item.optString("data")))
+                        .append("</span></article>");
+            }
+        }
+
+        return layoutStart("Mural", "mural")
+                + "<h1>Mural</h1>"
+                + "<p class=\"meta\">As mensagens ficam salvas no Dispositivo Android.</p>"
+                + "<form class=\"cartao\" method=\"post\" action=\"/mensagens\">"
+                + "<label for=\"nome\">Seu nome</label>"
+                + "<input id=\"nome\" name=\"nome\" maxlength=\"60\" placeholder=\"Ex.: Christian\" required>"
+                + "<label for=\"mensagem\">Mensagem</label>"
+                + "<textarea id=\"mensagem\" name=\"mensagem\" maxlength=\"500\" placeholder=\"Funcionou!\" required></textarea>"
+                + "<button type=\"submit\">Enviar para o mural</button></form>"
+                + "<h2>Mensagens</h2>"
+                + mural.toString()
+                + layoutEnd();
+    }
+    // ---------- Utilidades ----------
+    private void send(OutputStream out, int status, String contentType, String body) throws IOException {
+        if (contentType.startsWith("text/html")) body = translate(this, body);
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        String reason = status == 200 ? "OK" : status == 204 ? "No Content"
+                : status == 400 ? "Bad Request" : status == 401 ? "Unauthorized"
+                : status == 405 ? "Method Not Allowed" : status == 409 ? "Conflict" : "Not Found";
+        String headers = "HTTP/1.1 " + status + " " + reason + "\r\n"
+                + "Content-Type: " + contentType + "\r\n"
+                + "Content-Length: " + bytes.length + "\r\n"
+                + "Cache-Control: no-store\r\n"
+                + "Connection: close\r\n\r\n";
+        out.write(headers.getBytes(StandardCharsets.UTF_8));
+        out.write(bytes);
+    }
+
+    private void sendRedirect(OutputStream out, String location, String cookie) throws IOException {
+        StringBuilder headers = new StringBuilder();
+        headers.append("HTTP/1.1 303 See Other\r\n")
+                .append("Location: ").append(location).append("\r\n");
+        if (cookie != null) {
+            headers.append("Set-Cookie: ").append(cookie).append("\r\n");
+        }
+        headers.append("Content-Length: 0\r\n")
+                .append("Cache-Control: no-store\r\n")
+                .append("Connection: close\r\n\r\n");
+        out.write(headers.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    private Map<String, String> parseForm(String body) {
+        Map<String, String> result = new HashMap<>();
+        if (body == null || body.isEmpty()) return result;
+        String[] pairs = body.split("&");
+        for (String pair : pairs) {
+            int equals = pair.indexOf('=');
+            try {
+                if (equals >= 0) {
+                    String key = URLDecoder.decode(pair.substring(0, equals), "UTF-8");
+                    String value = URLDecoder.decode(pair.substring(equals + 1), "UTF-8");
+                    result.put(key, value);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return result;
+    }
+
+    private String urlEncode(String value) {
+        try {
+            return URLEncoder.encode(value == null ? "" : value, "UTF-8").replace("+", "%20");
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private String trimLimit(String value, int max) {
+        if (value == null) return "";
+        String trimmed = value.trim();
+        return trimmed.length() > max ? trimmed.substring(0, max) : trimmed;
+    }
+
+    private synchronized JSONArray loadMessages() {
+        SharedPreferences prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String raw = prefs.getString(KEY_MESSAGES, "[]");
+        try {
+            return new JSONArray(raw == null ? "[]" : raw);
+        } catch (JSONException e) {
+            return new JSONArray();
+        }
+    }
+
+    private synchronized void addMessage(String name, String text) {
+        JSONArray messages = loadMessages();
+        JSONObject item = new JSONObject();
+        try {
+            item.put("nome", name);
+            item.put("mensagem", text);
+            item.put("data", new SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.forLanguageTag("pt-BR"))
+                    .format(new Date()));
+        } catch (JSONException ignored) {
+        }
+        JSONArray trimmed = new JSONArray();
+        int start = Math.max(0, messages.length() - 99);
+        for (int i = start; i < messages.length(); i++) {
+            trimmed.put(messages.opt(i));
+        }
+        trimmed.put(item);
+        getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_MESSAGES, trimmed.toString())
+                .apply();
+    }
+
+    private String escapeHtml(String value) {
+        if (value == null) return "";
+        return value.replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+                .replace("\"", "&quot;")
+                .replace("'", "&#39;");
+    }
+}

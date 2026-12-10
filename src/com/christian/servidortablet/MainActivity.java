@@ -1,0 +1,790 @@
+package com.christian.servidortablet;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.DialogInterface;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.PackageManager;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.RectF;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.BatteryManager;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.StatFs;
+import android.provider.Settings;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.io.File;
+import java.text.SimpleDateFormat;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+
+public class MainActivity extends Activity {
+    private static final int GREEN = Color.rgb(67, 201, 63);
+    private static final int DARK = Color.rgb(35, 40, 46);
+    private static final int MUTED = Color.rgb(105, 116, 133);
+
+    private TextView statusView;
+    private TextView addressView;
+    private TextView pinView;
+    private TextView accessView;
+    private TextView clockView;
+    private TextView batteryView;
+    private TextView storageTextView;
+    private DonutView donutView;
+    private Button toggleButton;
+    private Button permissionButton;
+    private LinearLayout storageOptionsView;
+    private LinearLayout protectedListView;
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable refresher = new Runnable() {
+        @Override
+        public void run() {
+            refreshUi();
+            handler.postDelayed(this, 1000);
+        }
+    };
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
+        }
+
+        int pad = dp(20);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(pad, pad, pad, pad);
+        root.setBackgroundColor(Color.rgb(238, 240, 250));
+
+        // Cabeçalho
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView headerIcon = new ImageView(this);
+        int iconId = getResources().getIdentifier("splash_icon", "drawable", getPackageName());
+        if (iconId != 0) headerIcon.setImageResource(iconId);
+        header.addView(headerIcon, new LinearLayout.LayoutParams(dp(58), dp(58)));
+        LinearLayout headerTexts = new LinearLayout(this);
+        headerTexts.setOrientation(LinearLayout.VERTICAL);
+        headerTexts.setPadding(dp(14), 0, 0, 0);
+        TextView title = text("Meu Android NAS", 27, DARK, true);
+        TextView subtitle = text("Seus arquivos na sua rede Wi-Fi", 15, MUTED, false);
+        headerTexts.addView(title);
+        headerTexts.addView(subtitle);
+        header.addView(headerTexts, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        Button settingsButton = new Button(this);
+        settingsButton.setText("⚙️");
+        settingsButton.setTextSize(22);
+        GradientDrawable settingsBg = new GradientDrawable();
+        settingsBg.setColor(Color.WHITE);
+        settingsBg.setCornerRadius(dp(16));
+        settingsButton.setBackground(settingsBg);
+        settingsButton.setContentDescription(ServerService.translate(this, "Configurações"));
+        settingsButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showSettings();
+            }
+        });
+        header.addView(settingsButton, new LinearLayout.LayoutParams(dp(54), dp(54)));
+        root.addView(header);
+
+        // Relógio e bateria
+        LinearLayout clockCard = card();
+        LinearLayout clockRow = new LinearLayout(this);
+        clockRow.setOrientation(LinearLayout.HORIZONTAL);
+        clockRow.setGravity(Gravity.CENTER_VERTICAL);
+        clockView = text("--:--:--", 30, DARK, true);
+        batteryView = text("🔋 --%", 19, DARK, true);
+        batteryView.setGravity(Gravity.END);
+        clockRow.addView(clockView, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        clockRow.addView(batteryView, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        clockCard.addView(clockRow);
+        root.addView(clockCard);
+
+        // Armazenamento
+        LinearLayout storageCard = card();
+        storageCard.addView(text("Armazenamento", 20, DARK, true));
+        LinearLayout storageRow = new LinearLayout(this);
+        storageRow.setOrientation(LinearLayout.HORIZONTAL);
+        storageRow.setGravity(Gravity.CENTER_VERTICAL);
+        donutView = new DonutView();
+        storageRow.addView(donutView, new LinearLayout.LayoutParams(dp(150), dp(150)));
+        storageTextView = text("", 16, MUTED, false);
+        storageTextView.setPadding(dp(16), 0, 0, 0);
+        storageRow.addView(storageTextView, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        storageCard.addView(storageRow);
+        root.addView(storageCard);
+
+        // Servidor
+        LinearLayout serverCard = card();
+        serverCard.addView(text("Servidor", 20, DARK, true));
+        statusView = text("", 19, GREEN, true);
+        statusView.setPadding(0, dp(10), 0, 0);
+        serverCard.addView(statusView);
+        addressView = text("", 20, DARK, true);
+        addressView.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        addressView.setTextIsSelectable(true);
+        addressView.setPadding(0, dp(8), 0, 0);
+        serverCard.addView(addressView);
+        pinView = text("", 18, GREEN, true);
+        pinView.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        pinView.setPadding(0, dp(6), 0, dp(14));
+        serverCard.addView(pinView);
+
+        permissionButton = button("Permitir acesso aos arquivos", false);
+        permissionButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                requestFileAccess();
+            }
+        });
+        serverCard.addView(permissionButton);
+
+        toggleButton = button("Ligar servidor", true);
+        toggleButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (ServerService.running) {
+                    stopService(new Intent(MainActivity.this, ServerService.class));
+                    Toast.makeText(MainActivity.this, "Servidor desligado", Toast.LENGTH_SHORT).show();
+                } else {
+                    Intent intent = new Intent(MainActivity.this, ServerService.class);
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        startForegroundService(intent);
+                    } else {
+                        startService(intent);
+                    }
+                    Toast.makeText(MainActivity.this, "Ligando servidor…", Toast.LENGTH_SHORT).show();
+                }
+                handler.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        refreshUi();
+                    }
+                }, 600);
+            }
+        });
+        serverCard.addView(toggleButton);
+
+        Button openButton = button("Abrir o site neste Dispositivo Android", false);
+        openButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (!ServerService.running) {
+                    Toast.makeText(MainActivity.this, "Ligue o servidor primeiro", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                startActivity(new Intent(Intent.ACTION_VIEW,
+                        Uri.parse("http://127.0.0.1:" + ServerService.PORT)));
+            }
+        });
+        serverCard.addView(openButton);
+        root.addView(serverCard);
+
+        // Formas de acesso
+        LinearLayout accessCard = card();
+        accessCard.addView(text("Formas de acesso", 20, DARK, true));
+        accessView = text("", 15, MUTED, false);
+        accessView.setPadding(0, dp(10), 0, 0);
+        accessView.setTextIsSelectable(true);
+        accessCard.addView(accessView);
+        root.addView(accessCard);
+
+        // Escolha do armazenamento
+        LinearLayout choiceCard = card();
+        choiceCard.addView(text("Armazenamento disponível na rede", 20, DARK, true));
+        TextView choiceNote = text("Escolha o que o servidor vai mostrar: o armazenamento do "
+                + "Dispositivo Android, um cartão SD, um pendrive conectado, ou todos de uma vez.",
+                15, MUTED, false);
+        choiceNote.setPadding(0, dp(8), 0, dp(8));
+        choiceCard.addView(choiceNote);
+        storageOptionsView = new LinearLayout(this);
+        storageOptionsView.setOrientation(LinearLayout.VERTICAL);
+        choiceCard.addView(storageOptionsView);
+        Button refreshStorages = button("Atualizar lista de armazenamentos", false);
+        refreshStorages.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                buildStorageOptions();
+                buildProtectedList();
+                refreshStorage();
+                Toast.makeText(MainActivity.this, "Lista atualizada", Toast.LENGTH_SHORT).show();
+            }
+        });
+        choiceCard.addView(refreshStorages);
+        root.addView(choiceCard);
+
+        // Pastas com senha
+        LinearLayout protectedCard = card();
+        protectedCard.addView(text("Pastas com senha", 20, DARK, true));
+        TextView protectedNote = text("Uma pasta com senha fica bloqueada na rede: ela não abre "
+                + "pelo site, pelo Windows nem pelo gerenciador de arquivos até você tirar a senha aqui no app.",
+                15, MUTED, false);
+        protectedNote.setPadding(0, dp(8), 0, dp(8));
+        protectedCard.addView(protectedNote);
+        protectedListView = new LinearLayout(this);
+        protectedListView.setOrientation(LinearLayout.VERTICAL);
+        protectedCard.addView(protectedListView);
+        root.addView(protectedCard);
+
+        TextView note = text("Dicas: mantenha o Dispositivo Android ligado, na tomada e conectado ao Wi-Fi. "
+                + "O Dispositivo que vai acessar precisa estar na mesma rede. Se o Android fechar o app, "
+                + "desative a otimização de bateria para ele.\n\nBy @thianmatos", 15, MUTED, false);
+        note.setPadding(dp(4), dp(18), dp(4), 0);
+        root.addView(note);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(root);
+
+        // Tela de inicialização
+        final LinearLayout splash = new LinearLayout(this);
+        splash.setOrientation(LinearLayout.VERTICAL);
+        splash.setGravity(Gravity.CENTER);
+        splash.setBackgroundColor(Color.WHITE);
+        splash.setPadding(pad, pad, pad, pad);
+
+        ImageView splashIcon = new ImageView(this);
+        if (iconId != 0) splashIcon.setImageResource(iconId);
+        LinearLayout.LayoutParams iconParams = new LinearLayout.LayoutParams(dp(150), dp(150));
+        iconParams.gravity = Gravity.CENTER_HORIZONTAL;
+        splashIcon.setLayoutParams(iconParams);
+        splash.addView(splashIcon);
+
+        TextView splashTitle = text("Meu Android NAS", 30, DARK, true);
+        splashTitle.setGravity(Gravity.CENTER);
+        splashTitle.setPadding(0, dp(24), 0, dp(8));
+        splash.addView(splashTitle);
+
+        TextView splashBy = text("By @thianmatos", 18, MUTED, false);
+        splashBy.setGravity(Gravity.CENTER);
+        splash.addView(splashBy);
+
+        final FrameLayout frame = new FrameLayout(this);
+        frame.addView(scroll);
+        frame.addView(splash, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        setContentView(frame);
+
+        splashIcon.setAlpha(0f);
+        splashIcon.setScaleX(0.7f);
+        splashIcon.setScaleY(0.7f);
+        splashTitle.setAlpha(0f);
+        splashBy.setAlpha(0f);
+        splashBy.setTranslationY(dp(24));
+        splashIcon.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(600).start();
+        splashTitle.animate().alpha(1f).setStartDelay(350).setDuration(500).start();
+        splashBy.animate().alpha(1f).translationY(0f).setStartDelay(750).setDuration(550).start();
+
+        handler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                splash.animate().alpha(0f).setDuration(400).withEndAction(new Runnable() {
+                    @Override
+                    public void run() {
+                        frame.removeView(splash);
+                    }
+                }).start();
+            }
+        }, 2300);
+
+        buildStorageOptions();
+        buildProtectedList();
+        refreshUi();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        handler.post(refresher);
+        buildProtectedList();
+    }
+
+    @Override
+    protected void onPause() {
+        handler.removeCallbacks(refresher);
+        super.onPause();
+    }
+
+    // ---------- Construção de telas ----------
+    private LinearLayout card() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.WHITE);
+        bg.setCornerRadius(dp(24));
+        card.setBackground(bg);
+        card.setPadding(dp(20), dp(18), dp(20), dp(18));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        params.topMargin = dp(16);
+        card.setLayoutParams(params);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            card.setElevation(dp(2));
+        }
+        return card;
+    }
+
+    private TextView text(String value, int size, int color, boolean bold) {
+        TextView view = new TextView(this);
+        view.setText(ServerService.translate(this, value));
+        view.setTextSize(size);
+        view.setTextColor(color);
+        if (bold) view.setTypeface(Typeface.DEFAULT_BOLD);
+        return view;
+    }
+
+    private Button button(String label, boolean primary) {
+        Button button = new Button(this);
+        button.setText(ServerService.translate(this, label));
+        button.setTextSize(16);
+        button.setAllCaps(false);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(16));
+        if (primary) {
+            bg.setColor(GREEN);
+            button.setTextColor(Color.WHITE);
+        } else {
+            bg.setColor(Color.rgb(242, 245, 248));
+            bg.setStroke(dp(1), Color.rgb(220, 226, 235));
+            button.setTextColor(DARK);
+        }
+        button.setBackground(bg);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        params.topMargin = dp(10);
+        button.setLayoutParams(params);
+        return button;
+    }
+
+    private void showSettings() {
+        final String[] options = {
+                ServerService.translate(this, "Idioma") + "  🇧🇷 🇺🇸 🇪🇸",
+                ServerService.translate(this, "Criar senha de acesso")
+        };
+        new AlertDialog.Builder(this)
+                .setTitle(ServerService.translate(this, "Configurações"))
+                .setItems(options, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        if (which == 0) {
+                            showLanguageDialog();
+                        } else {
+                            askPassword(
+                                    ServerService.translate(MainActivity.this, "Criar senha de acesso"),
+                                    ServerService.translate(MainActivity.this,
+                                            "Essa senha será pedida para quem acessar pelo site, pelo Windows e pelo gerenciador de arquivos."),
+                                    new PasswordCallback() {
+                                        @Override
+                                        public void onPassword(String password) {
+                                            if (password.length() < 4) {
+                                                Toast.makeText(MainActivity.this,
+                                                        ServerService.translate(MainActivity.this,
+                                                                "Use pelo menos 4 caracteres"),
+                                                        Toast.LENGTH_SHORT).show();
+                                                return;
+                                            }
+                                            ServerService.setAccessPassword(MainActivity.this, password);
+                                            Toast.makeText(MainActivity.this,
+                                                    ServerService.translate(MainActivity.this,
+                                                            "Senha de acesso alterada"),
+                                                    Toast.LENGTH_SHORT).show();
+                                            refreshUi();
+                                        }
+                                    });
+                        }
+                    }
+                })
+                .show();
+    }
+
+    private void showLanguageDialog() {
+        final String[] labels = {"🇧🇷 Português", "🇺🇸 English", "🇪🇸 Español"};
+        final String[] codes = {"pt", "en", "es"};
+        String current = ServerService.language(this);
+        int checked = 0;
+        for (int i = 0; i < codes.length; i++) {
+            if (codes[i].equals(current)) checked = i;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(ServerService.translate(this, "Idioma"))
+                .setSingleChoiceItems(labels, checked, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        ServerService.setLanguage(MainActivity.this, codes[which]);
+                        dialog.dismiss();
+                        recreate();
+                    }
+                })
+                .setNegativeButton(ServerService.translate(this, "Cancelar"), null)
+                .show();
+    }
+
+    private void buildStorageOptions() {
+        if (storageOptionsView == null) return;
+        storageOptionsView.removeAllViews();
+        final RadioGroup group = new RadioGroup(this);
+        group.setOrientation(RadioGroup.VERTICAL);
+        String selected = ServerService.selectedRoot(this);
+        List<String[]> volumes = ServerService.storageVolumes(this);
+        for (final String[] volume : volumes) {
+            RadioButton radio = new RadioButton(this);
+            String detail = "";
+            if (!ServerService.ROOT_ALL.equals(volume[1])) {
+                try {
+                    StatFs stat = new StatFs(volume[1]);
+                    detail = "\n" + formatSize(stat.getAvailableBytes()) + " livres de "
+                            + formatSize(stat.getTotalBytes());
+                } catch (Exception ignored) {
+                }
+            }
+            radio.setText(ServerService.translate(this, volume[0] + detail));
+            radio.setTextSize(16);
+            radio.setTextColor(DARK);
+            radio.setPadding(dp(6), dp(10), dp(6), dp(10));
+            radio.setChecked(volume[1].equals(selected));
+            radio.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    ServerService.setSelectedRoot(MainActivity.this, volume[1]);
+                    buildProtectedList();
+                    refreshStorage();
+                    Toast.makeText(MainActivity.this,
+                            "Armazenamento alterado: " + volume[0], Toast.LENGTH_LONG).show();
+                }
+            });
+            group.addView(radio);
+        }
+        storageOptionsView.addView(group);
+    }
+
+    private void buildProtectedList() {
+        if (protectedListView == null) return;
+        protectedListView.removeAllViews();
+        File rootDir = ServerService.rootDirFor(this);
+        File[] children = rootDir == null ? null : rootDir.listFiles();
+        if (children == null) {
+            protectedListView.addView(text("Não consegui listar as pastas. Confira a permissão "
+                    + "de acesso aos arquivos.", 15, MUTED, false));
+            return;
+        }
+        Arrays.sort(children, new Comparator<File>() {
+            @Override
+            public int compare(File a, File b) {
+                return a.getName().compareToIgnoreCase(b.getName());
+            }
+        });
+        int shown = 0;
+        for (final File child : children) {
+            if (!child.isDirectory()) continue;
+            shown++;
+            final String rel = child.getName();
+            final boolean locked = ServerService.isProtectedFolder(this, rel);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(0, dp(6), 0, dp(6));
+            TextView name = text((locked ? "🔒 " : "📁 ") + rel, 16, DARK, false);
+            row.addView(name, new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            Button action = new Button(this);
+            action.setText(ServerService.translate(this, locked ? "Tirar senha" : "Colocar senha"));
+            action.setAllCaps(false);
+            action.setTextSize(14);
+            GradientDrawable bg = new GradientDrawable();
+            bg.setCornerRadius(dp(12));
+            bg.setColor(locked ? Color.rgb(253, 236, 236) : Color.rgb(232, 248, 230));
+            action.setBackground(bg);
+            action.setTextColor(locked ? Color.rgb(180, 35, 24) : Color.rgb(35, 120, 30));
+            action.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (locked) {
+                        askPassword("Tirar a senha de “" + rel + "”",
+                                "Digite a senha atual da pasta.", new PasswordCallback() {
+                                    @Override
+                                    public void onPassword(String password) {
+                                        if (ServerService.removeFolderPassword(
+                                                MainActivity.this, rel, password)) {
+                                            Toast.makeText(MainActivity.this,
+                                                    "Senha removida de " + rel, Toast.LENGTH_SHORT).show();
+                                            buildProtectedList();
+                                        } else {
+                                            Toast.makeText(MainActivity.this,
+                                                    "Senha incorreta", Toast.LENGTH_SHORT).show();
+                                        }
+                                    }
+                                });
+                    } else {
+                        askPassword("Colocar senha em “" + rel + "”",
+                                "Crie uma senha para esta pasta. Guarde bem: sem ela, "
+                                        + "a pasta continua bloqueada na rede.",
+                                new PasswordCallback() {
+                                    @Override
+                                    public void onPassword(String password) {
+                                        if (password.length() < 4) {
+                                            Toast.makeText(MainActivity.this,
+                                                    "Use pelo menos 4 caracteres", Toast.LENGTH_SHORT).show();
+                                            return;
+                                        }
+                                        ServerService.setFolderPassword(
+                                                MainActivity.this, rel, password);
+                                        Toast.makeText(MainActivity.this,
+                                                "Pasta " + rel + " protegida 🔒", Toast.LENGTH_SHORT).show();
+                                        buildProtectedList();
+                                    }
+                                });
+                    }
+                }
+            });
+            row.addView(action);
+            protectedListView.addView(row);
+        }
+        if (shown == 0) {
+            protectedListView.addView(text("Nenhuma pasta neste armazenamento.", 15, MUTED, false));
+        }
+    }
+
+    private interface PasswordCallback {
+        void onPassword(String password);
+    }
+
+    private void askPassword(String title, String message, final PasswordCallback callback) {
+        final EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        input.setHint("Senha");
+        int pad = dp(20);
+        LinearLayout wrapper = new LinearLayout(this);
+        wrapper.setPadding(pad, dp(8), pad, 0);
+        wrapper.addView(input, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setMessage(message)
+                .setView(wrapper)
+                .setPositiveButton("Confirmar", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        callback.onPassword(input.getText().toString());
+                    }
+                })
+                .setNegativeButton("Cancelar", null)
+                .show();
+    }
+
+    // ---------- Atualização ----------
+    private void requestFileAccess() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (Environment.isExternalStorageManager()) {
+                Toast.makeText(this, "Acesso aos arquivos já permitido", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            try {
+                Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:" + getPackageName()));
+                startActivity(intent);
+            } catch (Exception e) {
+                startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+            }
+        } else {
+            requestPermissions(new String[]{
+                    Manifest.permission.READ_EXTERNAL_STORAGE,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE}, 2);
+        }
+    }
+
+    private void refreshUi() {
+        if (statusView == null) return;
+        SimpleDateFormat clockFormat = new SimpleDateFormat("HH:mm:ss", Locale.forLanguageTag("pt-BR"));
+        String lang = ServerService.language(this);
+        Locale locale = "en".equals(lang) ? Locale.US
+                : "es".equals(lang) ? Locale.forLanguageTag("es") : Locale.forLanguageTag("pt-BR");
+        SimpleDateFormat dateFormat = new SimpleDateFormat("EEE, dd/MM/yyyy", locale);
+        Date now = new Date();
+        clockView.setText(clockFormat.format(now) + "\n" + dateFormat.format(now));
+        clockView.setTextSize(24);
+
+        try {
+            Intent battery = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (battery != null) {
+                int level = battery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+                int scale = battery.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+                int status = battery.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+                int percent = scale > 0 ? Math.round(level * 100f / scale) : -1;
+                boolean charging = status == BatteryManager.BATTERY_STATUS_CHARGING
+                        || status == BatteryManager.BATTERY_STATUS_FULL;
+                batteryView.setText((charging ? "🔌 " : "🔋 ") + percent + "%"
+                        + (charging ? "\n" + ServerService.translate(this, "carregando") : ""));
+            }
+        } catch (Exception ignored) {
+        }
+
+        refreshStorage();
+
+        pinView.setText(ServerService.translate(this, "Senha de acesso") + ": " + ServerService.pin(this));
+        boolean hasAccess = ServerService.hasFileAccess(this);
+        permissionButton.setVisibility(hasAccess ? View.GONE : View.VISIBLE);
+        String ip = ServerService.localAddress();
+        if (ServerService.running) {
+            statusView.setText(ServerService.translate(this, "● Servidor ligado"));
+            statusView.setTextColor(GREEN);
+            if (ip.isEmpty()) {
+                addressView.setText("http://127.0.0.1:" + ServerService.PORT
+                        + "\n(IP do Wi-Fi não detectado)");
+            } else {
+                addressView.setText("http://" + ip + ":" + ServerService.PORT);
+            }
+            toggleButton.setText(ServerService.translate(this, "Desligar servidor"));
+        } else {
+            statusView.setText(ServerService.translate(this, "○ Servidor desligado"));
+            statusView.setTextColor(Color.rgb(217, 119, 6));
+            if (ServerService.lastError != null && !ServerService.lastError.isEmpty()) {
+                addressView.setText(ServerService.lastError);
+            } else {
+                addressView.setText(ServerService.translate(this, "Toque em “Ligar servidor” para começar."));
+            }
+            toggleButton.setText(ServerService.translate(this, "Ligar servidor"));
+        }
+
+        String host = ip.isEmpty() ? "IP-do-Dispositivo-Android" : ip;
+        accessView.setText(ServerService.translate(this, "🌐 Site no navegador do Dispositivo:\nhttp://" + host + ":" + ServerService.PORT
+                + "\n\n🪟 Windows (Explorador de Arquivos → Mapear unidade de rede):\nhttp://"
+                + host + ":" + ServerService.PORT + "/dav"
+                + "\n\n📱 Gerenciador de arquivos do celular (FTP ou WebDAV, em “armazenamento de rede/remoto”):\nftp://"
+                + host + ":" + ServerService.FTP_PORT
+                + "\n\nUsuário: nas · Senha: o PIN acima"));
+    }
+
+    private void refreshStorage() {
+        if (donutView == null) return;
+        File rootDir = ServerService.rootDirFor(this);
+        try {
+            long total;
+            long free;
+            if (ServerService.ROOT_ALL.equals(ServerService.selectedRoot(this))) {
+                total = 0;
+                free = 0;
+                for (String[] volume : ServerService.storageVolumes(this)) {
+                    if (ServerService.ROOT_ALL.equals(volume[1])) continue;
+                    String path = volume[1].isEmpty()
+                            ? android.os.Environment.getExternalStorageDirectory().getAbsolutePath()
+                            : volume[1];
+                    try {
+                        StatFs stat = new StatFs(path);
+                        total += stat.getTotalBytes();
+                        free += stat.getAvailableBytes();
+                    } catch (Exception ignored) {
+                    }
+                }
+            } else {
+                StatFs stat = new StatFs(rootDir.getPath());
+                total = stat.getTotalBytes();
+                free = stat.getAvailableBytes();
+            }
+            long used = total - free;
+            int percent = total > 0 ? Math.round(used * 100f / total) : 0;
+            donutView.setPercent(percent);
+            storageTextView.setText(ServerService.translate(this, "● " + formatSize(used) + " usados\n"
+                    + "○ " + formatSize(free) + " livres\n"
+                    + "Total: " + formatSize(total) + "\n\n"
+                    + "Disponível na rede:\n" + ServerService.selectedRootLabel(this)));
+        } catch (Exception e) {
+            donutView.setPercent(0);
+            storageTextView.setText(ServerService.translate(this, "Não consegui ler o armazenamento selecionado."));
+        }
+    }
+
+    private String formatSize(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        String[] units = {"KB", "MB", "GB", "TB"};
+        double value = bytes;
+        int unit = -1;
+        while (value >= 1024 && unit < units.length - 1) {
+            value /= 1024;
+            unit++;
+        }
+        return String.format(Locale.forLanguageTag("pt-BR"), "%.1f %s", value, units[unit]);
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    // Gráfico de rosca do armazenamento
+    private class DonutView extends View {
+        private int percent = 0;
+        private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint subPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        DonutView() {
+            super(MainActivity.this);
+            ringPaint.setStyle(Paint.Style.STROKE);
+            ringPaint.setStrokeCap(Paint.Cap.ROUND);
+            textPaint.setColor(DARK);
+            textPaint.setTypeface(Typeface.DEFAULT_BOLD);
+            textPaint.setTextAlign(Paint.Align.CENTER);
+            subPaint.setColor(MUTED);
+            subPaint.setTextAlign(Paint.Align.CENTER);
+        }
+
+        void setPercent(int value) {
+            if (value != percent) {
+                percent = value;
+                invalidate();
+            }
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float size = Math.min(getWidth(), getHeight());
+            float stroke = size * 0.11f;
+            float inset = stroke / 2f + dp(4);
+            RectF oval = new RectF(inset, inset, size - inset, size - inset);
+            ringPaint.setStrokeWidth(stroke);
+            ringPaint.setColor(Color.rgb(232, 236, 244));
+            canvas.drawArc(oval, 0, 360, false, ringPaint);
+            ringPaint.setColor(percent >= 90 ? Color.rgb(217, 119, 6) : GREEN);
+            canvas.drawArc(oval, -90, percent * 3.6f, false, ringPaint);
+            textPaint.setTextSize(size * 0.24f);
+            canvas.drawText(percent + "%", size / 2f, size / 2f + size * 0.04f, textPaint);
+            subPaint.setTextSize(size * 0.11f);
+            canvas.drawText(ServerService.translate(MainActivity.this, "usado"), size / 2f, size / 2f + size * 0.18f, subPaint);
+        }
+    }
+}
