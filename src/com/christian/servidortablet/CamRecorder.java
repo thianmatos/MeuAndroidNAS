@@ -1,0 +1,821 @@
+package com.christian.servidortablet;
+
+import android.content.Context;
+import android.media.MediaCodec;
+import android.media.MediaFormat;
+import android.media.MediaMuxer;
+import android.os.Environment;
+import android.util.Base64;
+
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.security.MessageDigest;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+
+// NVR simples: ate 10 canais ONVIF/RTSP (ex.: Yoosee), H.264/H.265 via
+// RTP/UDP, gravando MP4 em segmentos de 5 minutos, sem re-encodar.
+public class CamRecorder {
+    public static final int MAX_CHANNELS = 10;
+
+    public static class Session {
+        public volatile boolean running = false;
+        public volatile boolean starting = false;
+        volatile boolean stopFlag = false;
+        public volatile String currentFile = "";
+        public volatile boolean liveOnly = false;
+        public volatile boolean motionOnly = false;
+        int channel = 0;
+        boolean cfgHevc;
+        byte[] cfgVps, cfgSps, cfgPps;
+        int cfgW, cfgH;
+        boolean hasConfig = false;
+        final StringBuilder logBuf = new StringBuilder();
+    }
+
+    private static final Session[] SESSIONS = new Session[MAX_CHANNELS];
+    static {
+        for (int i = 0; i < MAX_CHANNELS; i++) SESSIONS[i] = new Session();
+    }
+
+    public static Session session(int channel) {
+        return SESSIONS[Math.max(0, Math.min(MAX_CHANNELS - 1, channel))];
+    }
+
+    public static String log(int channel) {
+        Session session = session(channel);
+        synchronized (session.logBuf) { return session.logBuf.toString(); }
+    }
+
+    private static void log(Session session, String line) {
+        synchronized (session.logBuf) {
+            session.logBuf.append(new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date()))
+                    .append("  ").append(line).append("\n");
+            if (session.logBuf.length() > 12000)
+                session.logBuf.delete(0, session.logBuf.length() - 12000);
+        }
+    }
+
+    public static void start(final Context ctx, final int channel, final String name,
+                             final String ip, final String user, final String pass,
+                             final String stream, final String baseDir) {
+        final Session session = session(channel);
+        session.channel = channel;
+        if (session.running || session.starting) return;
+        session.starting = true;
+        session.stopFlag = false;
+        if (baseDir != null && !baseDir.isEmpty()) session.liveOnly = false;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String currentIp = ip;
+                while (!session.stopFlag) {
+                    try {
+                        record(session, ctx, name, currentIp, user, pass, stream, baseDir);
+                    } catch (Exception e) {
+                        log(session, "Conexao caiu: " + e.getMessage());
+                    }
+                    session.running = false;
+                    session.currentFile = "";
+                    if (session.stopFlag) break;
+                    log(session, "Procurando a camera na rede para reconectar...");
+                    String found = findCameraIp(ctx, session, channel, currentIp, user, pass);
+                    if (found != null && !found.isEmpty()) {
+                        if (!found.equals(currentIp)) {
+                            log(session, "Camera encontrada em novo IP: " + found);
+                            currentIp = found;
+                            ctx.getSharedPreferences("nas", Context.MODE_PRIVATE).edit()
+                                    .putString("cam_ch" + channel + "_ip", found).apply();
+                        }
+                    }
+                    for (int i = 0; i < 10 && !session.stopFlag; i++) {
+                        try { Thread.sleep(500); } catch (InterruptedException ignored) {}
+                    }
+                }
+                session.running = false;
+                session.starting = false;
+                session.currentFile = "";
+                log(session, "Gravacao parada pelo usuario.");
+            }
+        }).start();
+    }
+
+    public interface FrameListener {
+        void onConfig(boolean hevc, byte[] vps, byte[] sps, byte[] pps, int width, int height);
+        void onFrame(byte[] frame, boolean keyFrame, long ptsUs);
+    }
+
+    private static final FrameListener[] LISTENERS = new FrameListener[MAX_CHANNELS];
+
+    public static void setListener(int channel, FrameListener listener) {
+        int ch = Math.max(0, Math.min(MAX_CHANNELS - 1, channel));
+        LISTENERS[ch] = listener;
+        Session session = session(ch);
+        if (listener != null && session.hasConfig) {
+            listener.onConfig(session.cfgHevc, session.cfgVps, session.cfgSps,
+                    session.cfgPps, session.cfgW, session.cfgH);
+        }
+    }
+
+    public static void startLive(Context ctx, int channel, String name, String ip,
+                                 String user, String pass, String stream) {
+        Session session = session(channel);
+        if (session.running || session.starting) return;
+        session.liveOnly = true;
+        start(ctx, channel, name, ip, user, pass, stream, "");
+    }
+
+    public static void stop(int channel) {
+        Session session = session(channel);
+        session.stopFlag = true;
+        session.starting = false;
+        session.running = false;
+    }
+
+    // Varre a sub-rede procurando a camera (porta ONVIF 5000) e confirma
+    // a identidade pelo numero de serie ONVIF salvo do canal.
+    private static String findCameraIp(Context ctx, Session session, int channel, String knownIp,
+                                       String user, String pass) {
+        try {
+            String serial = ctx.getSharedPreferences("nas", Context.MODE_PRIVATE)
+                    .getString("cam_ch" + channel + "_serial", "");
+            String prefix = knownIp.substring(0, knownIp.lastIndexOf('.') + 1);
+            for (int i = 1; i < 255; i++) {
+                if (session.stopFlag) return null;
+                String candidate = prefix + i;
+                Socket probe = new Socket();
+                try {
+                    probe.connect(new java.net.InetSocketAddress(candidate, 5000), 250);
+                } catch (Exception e) {
+                    continue;
+                } finally {
+                    try { probe.close(); } catch (Exception ignored) {}
+                }
+                String info = onvifCall(candidate, user, pass,
+                        "<GetDeviceInformation xmlns=\"http://www.onvif.org/ver10/device/wsdl\"/>");
+                if (info == null) continue;
+                String foundSerial = extractTag(info, "SerialNumber");
+                if (foundSerial.isEmpty()) foundSerial = extractTag(info, "HardwareId");
+                if (serial == null || serial.isEmpty()) {
+                    if (!foundSerial.isEmpty()) {
+                        ctx.getSharedPreferences("nas", Context.MODE_PRIVATE).edit()
+                                .putString("cam_ch" + channel + "_serial", foundSerial).apply();
+                    }
+                    return candidate;
+                }
+                if (serial.equals(foundSerial)) return candidate;
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private static String extractTag(String xml, String tag) {
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("<[^>]*" + tag + "[^>]*>([^<]+)<").matcher(xml);
+        return m.find() ? m.group(1).trim() : "";
+    }
+
+    // ---------- RTSP ----------
+    private static class Rtsp {
+        Socket socket;
+        BufferedReader reader;
+        OutputStream out;
+        int cseq = 0;
+        String session = "";
+        String authHeader = "";
+        String base;
+
+        String request(String method, String url, String extra) throws Exception {
+            cseq++;
+            StringBuilder sb = new StringBuilder();
+            sb.append(method).append(" ").append(url).append(" RTSP/1.0\r\n");
+            sb.append("CSeq: ").append(cseq).append("\r\n");
+            sb.append("User-Agent: MeuAndroidCam\r\n");
+            if (!session.isEmpty()) sb.append("Session: ").append(session).append("\r\n");
+            if (!authHeader.isEmpty()) sb.append("Authorization: ").append(authHeader).append("\r\n");
+            if (extra != null) sb.append(extra);
+            sb.append("\r\n");
+            out.write(sb.toString().getBytes("UTF-8"));
+            out.flush();
+            String status = reader.readLine();
+            if (status == null) throw new Exception("Camera fechou a conexao");
+            StringBuilder headers = new StringBuilder(status).append("\n");
+            int len = 0;
+            String line;
+            while ((line = reader.readLine()) != null && !line.isEmpty()) {
+                headers.append(line).append("\n");
+                String low = line.toLowerCase(Locale.US);
+                if (low.startsWith("content-length:"))
+                    len = Integer.parseInt(line.substring(15).trim());
+                if (low.startsWith("session:"))
+                    session = line.substring(8).trim().split(";")[0];
+            }
+            String body = "";
+            if (len > 0) {
+                char[] buf = new char[len];
+                int read = 0;
+                while (read < len) {
+                    int n = reader.read(buf, read, len - read);
+                    if (n < 0) break;
+                    read += n;
+                }
+                body = new String(buf, 0, read);
+            }
+            return headers.toString() + "\n" + body;
+        }
+    }
+
+    private static String md5(String s) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("MD5");
+        byte[] d = md.digest(s.getBytes("UTF-8"));
+        StringBuilder sb = new StringBuilder();
+        for (byte b : d) sb.append(String.format("%02x", b));
+        return sb.toString();
+    }
+
+    private static void record(final Session session, Context ctx, String name, String ip, String user,
+                               String pass, String stream, String baseDir) throws Exception {
+        String path = stream.startsWith("/") ? stream : "/" + stream;
+        String url = "rtsp://" + ip + ":554" + path;
+        // Igual ao IP Cam Viewer (Generic ONVIF): pergunta pra camera, na
+        // porta ONVIF 5000, qual e o endereco real do stream.
+        try {
+            String onvifUrl = onvifStreamUri(ip, user, pass, path.contains("2"));
+            if (onvifUrl != null && onvifUrl.startsWith("rtsp://")) {
+                url = onvifUrl;
+                log(session, "ONVIF respondeu o endereco do stream.");
+            }
+        } catch (Exception e) {
+            log(session, "ONVIF nao respondeu (" + e.getMessage() + "), usando endereco padrao.");
+        }
+        log(session, "Conectando em " + url.replaceAll("://[^@/]+@", "://") + " ...");
+        Rtsp rtsp = new Rtsp();
+        rtsp.base = url;
+        rtsp.socket = new Socket(InetAddress.getByName(ip), 554);
+        rtsp.socket.setSoTimeout(10000);
+        rtsp.reader = new BufferedReader(new InputStreamReader(rtsp.socket.getInputStream(), "UTF-8"));
+        rtsp.out = rtsp.socket.getOutputStream();
+
+        String resp = rtsp.request("DESCRIBE", url, "Accept: application/sdp\r\n");
+        if (resp.contains("401")) {
+            // Digest ou Basic
+            String realm = grab(resp, "realm=\"", "\"");
+            String nonce = grab(resp, "nonce=\"", "\"");
+            if (realm != null && nonce != null) {
+                String uri = url;
+                String ha1 = md5(user + ":" + realm + ":" + pass);
+                String ha2 = md5("DESCRIBE:" + uri);
+                String response = md5(ha1 + ":" + nonce + ":" + ha2);
+                rtsp.authHeader = "Digest username=\"" + user + "\", realm=\"" + realm
+                        + "\", nonce=\"" + nonce + "\", uri=\"" + uri
+                        + "\", response=\"" + response + "\"";
+            } else {
+                rtsp.authHeader = "Basic " + Base64.encodeToString(
+                        (user + ":" + pass).getBytes("UTF-8"), Base64.NO_WRAP);
+            }
+            resp = rtsp.request("DESCRIBE", url, "Accept: application/sdp\r\n");
+        }
+        if (!resp.contains("200")) throw new Exception("Camera recusou (verifique IP/senha/NVR ligado): "
+                + resp.split("\n")[0]);
+        String sdp = resp.substring(resp.indexOf("\n\n") + 2);
+        log(session, "Camera respondeu. Preparando gravacao...");
+
+        // faixa de video e parametros H.264
+        String control = null;
+        byte[] sps = null, pps = null, vps = null;
+        boolean hevc = sdp.toUpperCase(Locale.US).contains("H265") || sdp.toUpperCase(Locale.US).contains("HEVC");
+        boolean inVideo = false;
+        for (String l : sdp.split("\n")) {
+            l = l.trim();
+            if (l.startsWith("m=video")) inVideo = true;
+            else if (l.startsWith("m=")) inVideo = false;
+            if (!inVideo) continue;
+            if (l.startsWith("a=control:")) control = l.substring(10).trim();
+            if (l.contains("sprop-vps=")) {
+                vps = Base64.decode(l.substring(l.indexOf("sprop-vps=") + 10).split(";")[0].trim(), Base64.DEFAULT);
+            }
+            if (l.contains("sprop-sps=")) {
+                sps = Base64.decode(l.substring(l.indexOf("sprop-sps=") + 10).split(";")[0].trim(), Base64.DEFAULT);
+            }
+            if (l.contains("sprop-pps=")) {
+                pps = Base64.decode(l.substring(l.indexOf("sprop-pps=") + 10).split(";")[0].trim(), Base64.DEFAULT);
+            }
+            if (l.contains("sprop-parameter-sets=")) {
+                String v = l.substring(l.indexOf("sprop-parameter-sets=") + 21).split(";")[0].trim();
+                String[] parts = v.split(",");
+                if (parts.length >= 2) {
+                    sps = Base64.decode(parts[0], Base64.DEFAULT);
+                    pps = Base64.decode(parts[1], Base64.DEFAULT);
+                }
+            }
+        }
+        String trackUrl;
+        if (control == null || control.equals("*")) trackUrl = url;
+        else if (control.startsWith("rtsp://")) trackUrl = control;
+        else trackUrl = url + (url.endsWith("/") ? "" : "/") + control;
+
+        DatagramSocket udp = new DatagramSocket();
+        int clientPort = udp.getLocalPort();
+        if (clientPort % 2 != 0) { udp.close(); udp = new DatagramSocket(clientPort + 1); clientPort++; }
+        udp.setSoTimeout(5000);
+        // digest precisa ser refeito por metodo/uri
+        if (rtsp.authHeader.startsWith("Digest")) {
+            String realm = grab(rtsp.authHeader, "realm=\"", "\"");
+            String nonce = grab(rtsp.authHeader, "nonce=\"", "\"");
+            String ha1 = md5(user + ":" + realm + ":" + pass);
+            String ha2 = md5("SETUP:" + trackUrl);
+            String response = md5(ha1 + ":" + nonce + ":" + ha2);
+            rtsp.authHeader = "Digest username=\"" + user + "\", realm=\"" + realm
+                    + "\", nonce=\"" + nonce + "\", uri=\"" + trackUrl
+                    + "\", response=\"" + response + "\"";
+        }
+        String setup = rtsp.request("SETUP", trackUrl,
+                "Transport: RTP/AVP/UDP;unicast;client_port=" + clientPort + "-" + (clientPort + 1) + "\r\n");
+        if (!setup.contains("200")) throw new Exception("SETUP recusado: " + setup.split("\n")[0]);
+        if (rtsp.authHeader.startsWith("Digest")) {
+            String realm = grab(rtsp.authHeader, "realm=\"", "\"");
+            String nonce = grab(rtsp.authHeader, "nonce=\"", "\"");
+            String ha1 = md5(user + ":" + realm + ":" + pass);
+            String ha2 = md5("PLAY:" + url);
+            String response = md5(ha1 + ":" + nonce + ":" + ha2);
+            rtsp.authHeader = "Digest username=\"" + user + "\", realm=\"" + realm
+                    + "\", nonce=\"" + nonce + "\", uri=\"" + url
+                    + "\", response=\"" + response + "\"";
+        }
+        String play = rtsp.request("PLAY", url, "Range: npt=0.000-\r\n");
+        if (!play.contains("200")) throw new Exception("PLAY recusado: " + play.split("\n")[0]);
+        log(session, "Recebendo video da camera.");
+
+        File base = (baseDir == null || baseDir.isEmpty())
+                ? Environment.getExternalStorageDirectory() : new File(baseDir);
+        File dir = new File(base,
+                "MeuAndroidCam/" + name.replaceAll("[^A-Za-z0-9_-]", "_"));
+        dir.mkdirs();
+
+        int[] wh = sps != null ? parseSps(sps) : new int[]{1280, 720};
+        log(session, "Codec: " + (hevc ? "H.265" : "H.264") + "  Resolucao: " + wh[0] + "x" + wh[1]);
+        session.cfgHevc = hevc;
+        session.cfgVps = vps;
+        session.cfgSps = sps;
+        session.cfgPps = pps;
+        session.cfgW = wh[0];
+        session.cfgH = wh[1];
+        session.hasConfig = true;
+        FrameListener listener0 = LISTENERS[session.channel];
+        if (listener0 != null) listener0.onConfig(hevc, vps, sps, pps, wh[0], wh[1]);
+
+        MediaMuxer muxer = null;
+        int track = -1;
+        long segmentStart = 0;
+        long firstTs = -1;
+        ByteArrayOutputStream fuBuffer = new ByteArrayOutputStream();
+        List<byte[]> pendingNals = new ArrayList<>();
+        byte[] buf = new byte[65536];
+        long lastPacket = System.currentTimeMillis();
+        long lastKeepalive = System.currentTimeMillis();
+        boolean announced = false;
+        int segmentMaxFrame = 0;
+        File segmentFile = null;
+        long packetCount = 0;
+        long frameCount = 0;
+        long keyCount = 0;
+        long streamStart = System.currentTimeMillis();
+        long lastStats = System.currentTimeMillis();
+        java.util.Set<Integer> nalTypes = new java.util.HashSet<>();
+
+        while (!session.stopFlag) {
+            DatagramPacket packet = new DatagramPacket(buf, buf.length);
+            try {
+                udp.receive(packet);
+            } catch (Exception e) {
+                if (System.currentTimeMillis() - lastPacket > 15000)
+                    throw new Exception("Sem video da camera ha 15s (timeout)");
+                continue;
+            }
+            lastPacket = System.currentTimeMillis();
+            packetCount++;
+            if (System.currentTimeMillis() - lastKeepalive > 30000) {
+                lastKeepalive = System.currentTimeMillis();
+                try { rtsp.request("OPTIONS", url, null); } catch (Exception ignored) {}
+            }
+            byte[] data = packet.getData();
+            int len = packet.getLength();
+            if (len < 12) continue;
+            int cc = data[0] & 0x0F;
+            boolean ext = (data[0] & 0x10) != 0;
+            boolean marker = (data[1] & 0x80) != 0;
+            long rtpTs = ((long) (data[4] & 0xFF) << 24) | ((data[5] & 0xFF) << 16)
+                    | ((data[6] & 0xFF) << 8) | (data[7] & 0xFF);
+            int offset = 12 + cc * 4;
+            if (ext && len > offset + 4) {
+                int extLen = ((data[offset + 2] & 0xFF) << 8) | (data[offset + 3] & 0xFF);
+                offset += 4 + extLen * 4;
+            }
+            if (offset >= len) continue;
+            int nalType = hevc ? ((data[offset] >> 1) & 0x3F) : (data[offset] & 0x1F);
+            nalTypes.add(nalType);
+            if (System.currentTimeMillis() - lastStats > 5000 && muxer == null) {
+                lastStats = System.currentTimeMillis();
+                log(session, "Pacotes: " + packetCount + "  quadros: " + frameCount
+                        + "  chave: " + keyCount + "  tipos: " + nalTypes
+                        + "  sps/pps: " + (sps != null) + "/" + (pps != null));
+            }
+            if (!hevc && nalType == 7) sps = Arrays.copyOfRange(data, offset, len);
+            if (!hevc && nalType == 8) pps = Arrays.copyOfRange(data, offset, len);
+            if (hevc && nalType == 32) vps = Arrays.copyOfRange(data, offset, len);
+            if (hevc && nalType == 33) sps = Arrays.copyOfRange(data, offset, len);
+            if (hevc && nalType == 34) pps = Arrays.copyOfRange(data, offset, len);
+
+            if (hevc && nalType == 48) { // AP (aggregation)
+                int p2 = offset + 2;
+                while (p2 + 2 <= len) {
+                    int n = ((data[p2] & 0xFF) << 8) | (data[p2 + 1] & 0xFF);
+                    p2 += 2;
+                    if (p2 + n > len) break;
+                    byte[] nal = Arrays.copyOfRange(data, p2, p2 + n);
+                    int t = (nal[0] >> 1) & 0x3F;
+                    if (t == 32) vps = nal;
+                    if (t == 33) sps = nal;
+                    if (t == 34) pps = nal;
+                    pendingNals.add(nal);
+                    p2 += n;
+                }
+            } else if (hevc && nalType == 49) { // FU
+                if (len < offset + 3) continue;
+                int fuHeader = data[offset + 2] & 0xFF;
+                boolean start = (fuHeader & 0x80) != 0;
+                boolean end = (fuHeader & 0x40) != 0;
+                if (start) {
+                    fuBuffer.reset();
+                    fuBuffer.write((data[offset] & 0x81) | ((fuHeader & 0x3F) << 1));
+                    fuBuffer.write(data[offset + 1]);
+                }
+                fuBuffer.write(data, offset + 3, len - offset - 3);
+                if (end) pendingNals.add(fuBuffer.toByteArray());
+            } else if (hevc) {
+                pendingNals.add(Arrays.copyOfRange(data, offset, len));
+            } else if (nalType >= 1 && nalType <= 23) {
+                pendingNals.add(Arrays.copyOfRange(data, offset, len));
+            } else if (nalType == 24) { // STAP-A
+                int p = offset + 1;
+                while (p + 2 <= len) {
+                    int n = ((data[p] & 0xFF) << 8) | (data[p + 1] & 0xFF);
+                    p += 2;
+                    if (p + n > len) break;
+                    byte[] nal = Arrays.copyOfRange(data, p, p + n);
+                    if ((nal[0] & 0x1F) == 7) sps = nal;
+                    if ((nal[0] & 0x1F) == 8) pps = nal;
+                    pendingNals.add(nal);
+                    p += n;
+                }
+            } else if (nalType == 28) { // FU-A
+                if (len < offset + 2) continue;
+                int fuHeader = data[offset + 1] & 0xFF;
+                boolean start = (fuHeader & 0x80) != 0;
+                boolean end = (fuHeader & 0x40) != 0;
+                if (start) {
+                    fuBuffer.reset();
+                    fuBuffer.write((data[offset] & 0xE0) | (fuHeader & 0x1F));
+                }
+                fuBuffer.write(data, offset + 2, len - offset - 2);
+                if (end) pendingNals.add(fuBuffer.toByteArray());
+            }
+
+            if (!marker || pendingNals.isEmpty()) continue;
+            frameCount++;
+
+            // monta o frame (access unit) em Annex-B
+            ByteArrayOutputStream frame = new ByteArrayOutputStream();
+            boolean keyFrame = false;
+            for (byte[] nal : pendingNals) {
+                int t = hevc ? ((nal[0] >> 1) & 0x3F) : (nal[0] & 0x1F);
+                if (hevc ? (t == 19 || t == 20) : t == 5) { keyFrame = true; keyCount++; }
+                frame.write(new byte[]{0, 0, 0, 1});
+                frame.write(nal);
+            }
+            pendingNals.clear();
+            byte[] frameBytes = frame.toByteArray();
+            if (frameBytes.length > segmentMaxFrame) segmentMaxFrame = frameBytes.length;
+            FrameListener listener = LISTENERS[session.channel];
+            if (listener != null) {
+                long pts = firstTs < 0 ? 0 : (rtpTs - firstTs) * 1000000L / 90000L;
+                listener.onFrame(frameBytes, keyFrame, Math.max(0, pts));
+            }
+            if (session.liveOnly) {
+                if (firstTs < 0) firstTs = rtpTs;
+                session.running = true;
+                session.starting = false;
+                continue;
+            }
+
+            if (muxer == null) {
+                if (sps == null || pps == null) continue;
+                if (!keyFrame && System.currentTimeMillis() - streamStart < 8000) continue;
+                String stamp = new SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US).format(new Date());
+                File file = new File(dir, stamp + ".mp4");
+                segmentFile = file;
+                segmentMaxFrame = 0;
+                muxer = new MediaMuxer(file.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+                MediaFormat format = MediaFormat.createVideoFormat(
+                        hevc ? "video/hevc" : "video/avc", wh[0], wh[1]);
+                if (hevc) {
+                    ByteArrayOutputStream csd = new ByteArrayOutputStream();
+                    if (vps != null) csd.write(annexB(vps));
+                    csd.write(annexB(sps));
+                    csd.write(annexB(pps));
+                    format.setByteBuffer("csd-0", ByteBuffer.wrap(csd.toByteArray()));
+                } else {
+                    format.setByteBuffer("csd-0", ByteBuffer.wrap(annexB(sps)));
+                    format.setByteBuffer("csd-1", ByteBuffer.wrap(annexB(pps)));
+                }
+                track = muxer.addTrack(format);
+                muxer.start();
+                segmentStart = System.currentTimeMillis();
+                firstTs = rtpTs;
+                session.currentFile = file.getName();
+                session.running = true;
+                session.starting = false;
+                if (!announced) { log(session, "Gravando em MeuAndroidCam/" + dir.getName() + "/"); announced = true; }
+                else log(session, "Novo segmento: " + file.getName());
+                pruneOld(dir);
+            }
+
+            long ptsUs = (rtpTs - firstTs) * 1000000L / 90000L;
+            if (ptsUs < 0) ptsUs = 0;
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            info.set(0, frameBytes.length, ptsUs,
+                    keyFrame ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
+            try {
+                muxer.writeSampleData(track, ByteBuffer.wrap(frameBytes), info);
+                
+            } catch (Exception e) {
+                log(session, "Erro ao gravar frame: " + e.getMessage());
+            }
+
+            if (System.currentTimeMillis() - segmentStart > 60 * 1000 && keyFrame) {
+                try { muxer.stop(); } catch (Exception ignored) {}
+                muxer.release();
+                muxer = null;
+                if (session.motionOnly && segmentFile != null && segmentMaxFrame < 12000) {
+                    segmentFile.delete();
+                    log(session, "Segmento sem movimento descartado.");
+                }
+            }
+        }
+        if (muxer != null) {
+            try { muxer.stop(); } catch (Exception ignored) {}
+            muxer.release();
+        }
+        try { rtsp.request("TEARDOWN", url, null); } catch (Exception ignored) {}
+        udp.close();
+        rtsp.socket.close();
+    }
+
+    private static byte[] annexB(byte[] nal) {
+        byte[] out = new byte[nal.length + 4];
+        out[3] = 1;
+        System.arraycopy(nal, 0, out, 4, nal.length);
+        return out;
+    }
+
+
+    // ---------- ONVIF (porta 5000, igual ao Generic ONVIF do IP Cam Viewer) ----------
+    static String onvifStreamUri(String ip, String user, String pass,
+                                         boolean subStream) throws Exception {
+        String profiles = onvifCall(ip, user, pass,
+                "<trt:GetProfiles xmlns:trt=\"http://www.onvif.org/ver10/media/wsdl\"/>");
+        java.util.List<String> tokens = new java.util.ArrayList<>();
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("Profiles[^>]*token=\"([^\"]+)\"").matcher(profiles);
+        while (m.find()) tokens.add(m.group(1));
+        if (tokens.isEmpty()) throw new Exception("sem perfis");
+        String token = tokens.get(subStream && tokens.size() > 1 ? 1 : 0);
+        String body = "<trt:GetStreamUri xmlns:trt=\"http://www.onvif.org/ver10/media/wsdl\">"
+                + "<trt:StreamSetup><tt:Stream xmlns:tt=\"http://www.onvif.org/ver10/schema\">RTP-Unicast</tt:Stream>"
+                + "<tt:Transport xmlns:tt=\"http://www.onvif.org/ver10/schema\"><tt:Protocol>UDP</tt:Protocol></tt:Transport></trt:StreamSetup>"
+                + "<trt:ProfileToken>" + token + "</trt:ProfileToken></trt:GetStreamUri>";
+        String resp = onvifCall(ip, user, pass, body);
+        java.util.regex.Matcher um = java.util.regex.Pattern
+                .compile("<[^>]*:?Uri>([^<]+)</").matcher(resp);
+        if (!um.find()) throw new Exception("sem Uri");
+        return um.group(1).replace("&amp;", "&").trim();
+    }
+
+    private static String onvifCall(String ip, String user, String pass, String body) throws Exception {
+        byte[] nonce = new byte[16];
+        new java.security.SecureRandom().nextBytes(nonce);
+        String created = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+                .format(new Date());
+        MessageDigest sha1 = MessageDigest.getInstance("SHA-1");
+        sha1.update(nonce);
+        sha1.update(created.getBytes("UTF-8"));
+        sha1.update(pass.getBytes("UTF-8"));
+        String digest = Base64.encodeToString(sha1.digest(), Base64.NO_WRAP);
+        String nonceB64 = Base64.encodeToString(nonce, Base64.NO_WRAP);
+        String soap = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                + "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\">"
+                + "<s:Header><Security xmlns=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd\">"
+                + "<UsernameToken><Username>" + user + "</Username>"
+                + "<Password Type=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest\">"
+                + digest + "</Password>"
+                + "<Nonce EncodingType=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary\">"
+                + nonceB64 + "</Nonce>"
+                + "<Created xmlns=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd\">"
+                + created + "</Created></UsernameToken></Security></s:Header>"
+                + "<s:Body>" + body + "</s:Body></s:Envelope>";
+        java.net.HttpURLConnection conn = (java.net.HttpURLConnection)
+                new java.net.URL("http://" + ip + ":5000/onvif/device_service").openConnection();
+        conn.setConnectTimeout(6000);
+        conn.setReadTimeout(6000);
+        conn.setRequestMethod("POST");
+        conn.setDoOutput(true);
+        conn.setRequestProperty("Content-Type", "application/soap+xml; charset=utf-8");
+        OutputStream os = conn.getOutputStream();
+        os.write(soap.getBytes("UTF-8"));
+        os.close();
+        java.io.InputStream in = conn.getResponseCode() >= 400
+                ? conn.getErrorStream() : conn.getInputStream();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        while (in != null && (n = in.read(buf)) > 0) out.write(buf, 0, n);
+        return out.toString("UTF-8");
+    }
+
+
+    // Foto atual da camera via ONVIF GetSnapshotUri (para o site ao vivo)
+    public static byte[] snapshot(String ip, String user, String pass) throws Exception {
+        String profiles = onvifCall(ip, user, pass,
+                "<trt:GetProfiles xmlns:trt=\"http://www.onvif.org/ver10/media/wsdl\"/>");
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("Profiles[^>]*token=\"([^\"]+)\"").matcher(profiles);
+        if (!m.find()) throw new Exception("sem perfis");
+        String resp = onvifCall(ip, user, pass,
+                "<trt:GetSnapshotUri xmlns:trt=\"http://www.onvif.org/ver10/media/wsdl\">"
+                + "<trt:ProfileToken>" + m.group(1) + "</trt:ProfileToken></trt:GetSnapshotUri>");
+        java.util.regex.Matcher um = java.util.regex.Pattern
+                .compile("<[^>]*:?Uri>([^<]+)</").matcher(resp);
+        if (!um.find()) throw new Exception("camera sem foto ONVIF");
+        String uri = um.group(1).replace("&amp;", "&").trim();
+        java.net.HttpURLConnection conn = (java.net.HttpURLConnection)
+                new java.net.URL(uri).openConnection();
+        conn.setConnectTimeout(6000);
+        conn.setReadTimeout(6000);
+        conn.setRequestProperty("Authorization", "Basic " + Base64.encodeToString(
+                (user + ":" + pass).getBytes("UTF-8"), Base64.NO_WRAP));
+        java.io.InputStream in = conn.getInputStream();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        return out.toByteArray();
+    }
+
+    private static void pruneOld(File dir) {
+        // mantem no maximo ~10 GB de gravacoes por camera
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        Arrays.sort(files, new java.util.Comparator<File>() {
+            @Override public int compare(File a, File b) {
+                return Long.compare(a.lastModified(), b.lastModified());
+            }
+        });
+        long total = 0;
+        for (File f : files) total += f.length();
+        long max = 10L * 1024 * 1024 * 1024;
+        try {
+            android.os.StatFs stat = new android.os.StatFs(dir.getAbsolutePath());
+            long free = stat.getAvailableBytes();
+            long totalSpace = stat.getTotalBytes();
+            // NVR real: se o armazenamento esta enchendo, apaga as mais antigas
+            while (free < Math.max(500L * 1024 * 1024, totalSpace / 10)
+                    && files.length > 1) {
+                java.io.File oldest = files[0];
+                long len = oldest.length();
+                if (!oldest.delete()) break;
+                free += len;
+                files = java.util.Arrays.copyOfRange(files, 1, files.length);
+            }
+        } catch (Exception ignored) {
+        }
+        for (File f : files) {
+            if (total <= max) break;
+            total -= f.length();
+            f.delete();
+        }
+    }
+
+    private static String grab(String text, String start, String end) {
+        int i = text.indexOf(start);
+        if (i < 0) return null;
+        int j = text.indexOf(end, i + start.length());
+        if (j < 0) return null;
+        return text.substring(i + start.length(), j);
+    }
+
+    // dimensoes a partir do SPS (H.264)
+    private static int[] parseSps(byte[] sps) {
+        try {
+            ByteArrayOutputStream clean = new ByteArrayOutputStream();
+            for (int i = 1; i < sps.length; i++) {
+                if (i + 2 < sps.length && sps[i] == 0 && sps[i + 1] == 0 && sps[i + 2] == 3) {
+                    clean.write(0); clean.write(0); i += 2;
+                } else clean.write(sps[i]);
+            }
+            BitReader br = new BitReader(clean.toByteArray());
+            int profile = br.u(8);
+            br.u(8); br.u(8);
+            br.ue(); // sps id
+            int chroma = 1;
+            if (profile == 100 || profile == 110 || profile == 122 || profile == 244
+                    || profile == 44 || profile == 83 || profile == 86 || profile == 118
+                    || profile == 128 || profile == 138 || profile == 139 || profile == 134) {
+                chroma = br.ue();
+                if (chroma == 3) br.u(1);
+                br.ue(); br.ue();
+                br.u(1);
+                if (br.u(1) == 1) {
+                    int n = chroma != 3 ? 8 : 12;
+                    for (int i = 0; i < n; i++) {
+                        if (br.u(1) == 1) {
+                            int size = i < 6 ? 16 : 64;
+                            int last = 8, next = 8;
+                            for (int k = 0; k < size; k++) {
+                                if (next != 0) {
+                                    int delta = br.se();
+                                    next = (last + delta + 256) % 256;
+                                }
+                                last = next == 0 ? last : next;
+                            }
+                        }
+                    }
+                }
+            }
+            br.ue(); // log2_max_frame_num
+            int pocType = br.ue();
+            if (pocType == 0) br.ue();
+            else if (pocType == 1) {
+                br.u(1); br.se(); br.se();
+                int n = br.ue();
+                for (int i = 0; i < n; i++) br.se();
+            }
+            br.ue(); // max_num_ref_frames
+            br.u(1); // gaps
+            int widthMbs = br.ue() + 1;
+            int heightMap = br.ue() + 1;
+            int frameMbsOnly = br.u(1);
+            if (frameMbsOnly == 0) br.u(1);
+            br.u(1); // direct_8x8
+            int cropLeft = 0, cropRight = 0, cropTop = 0, cropBottom = 0;
+            if (br.u(1) == 1) {
+                cropLeft = br.ue(); cropRight = br.ue();
+                cropTop = br.ue(); cropBottom = br.ue();
+            }
+            int subWidth = chroma == 1 || chroma == 2 ? 2 : 1;
+            int subHeight = chroma == 1 ? 2 : 1;
+            int width = widthMbs * 16 - (cropLeft + cropRight) * subWidth;
+            int height = (2 - frameMbsOnly) * heightMap * 16
+                    - (cropTop + cropBottom) * subHeight * (2 - frameMbsOnly);
+            if (width > 0 && height > 0) return new int[]{width, height};
+        } catch (Exception ignored) {}
+        return new int[]{1280, 720};
+    }
+
+    private static class BitReader {
+        private final byte[] data;
+        private int pos = 0;
+        BitReader(byte[] data) { this.data = data; }
+        int u(int n) {
+            int v = 0;
+            for (int i = 0; i < n; i++) {
+                int byteIdx = pos / 8;
+                int bit = byteIdx < data.length
+                        ? (data[byteIdx] >> (7 - pos % 8)) & 1 : 0;
+                v = (v << 1) | bit;
+                pos++;
+            }
+            return v;
+        }
+        int ue() {
+            int zeros = 0;
+            while (u(1) == 0 && zeros < 32) zeros++;
+            return (1 << zeros) - 1 + u(zeros);
+        }
+        int se() {
+            int v = ue();
+            return (v % 2 == 0) ? -(v / 2) : (v + 1) / 2;
+        }
+    }
+}
