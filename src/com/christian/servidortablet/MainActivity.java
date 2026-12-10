@@ -49,9 +49,13 @@ import java.util.List;
 import java.util.Locale;
 
 public class MainActivity extends Activity {
-    private static final int GREEN = Color.rgb(67, 201, 63);
-    private static final int DARK = Color.rgb(35, 40, 46);
-    private static final int MUTED = Color.rgb(105, 116, 133);
+    private static final int GREEN = Color.rgb(46, 204, 64);
+    private static int DARK = Color.rgb(20, 26, 22);
+    private static int MUTED = Color.rgb(95, 110, 100);
+    private static int BG = Color.rgb(244, 247, 244);
+    private static int CARD = Color.WHITE;
+    private static int SOFT = Color.rgb(238, 245, 238);
+    private static boolean darkMode = false;
 
     private TextView statusView;
     private TextView addressView;
@@ -89,6 +93,20 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        darkMode = getSharedPreferences("nas", MODE_PRIVATE).getBoolean("tema_escuro", false);
+        if (darkMode) {
+            DARK = Color.rgb(240, 247, 240);
+            MUTED = Color.rgb(160, 175, 165);
+            BG = Color.rgb(10, 14, 11);
+            CARD = Color.rgb(22, 30, 24);
+            SOFT = Color.rgb(30, 40, 32);
+        } else {
+            DARK = Color.rgb(20, 26, 22);
+            MUTED = Color.rgb(95, 110, 100);
+            BG = Color.rgb(244, 247, 244);
+            CARD = Color.WHITE;
+            SOFT = Color.rgb(238, 245, 238);
+        }
 
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -99,7 +117,7 @@ public class MainActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(pad, pad, pad, dp(110));
-        root.setBackgroundColor(Color.rgb(238, 240, 250));
+        root.setBackgroundColor(BG);
 
         // Cabeçalho
         LinearLayout header = new LinearLayout(this);
@@ -119,10 +137,11 @@ public class MainActivity extends Activity {
         header.addView(headerTexts, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         Button settingsButton = new Button(this);
-        settingsButton.setText("⚙️");
+        settingsButton.setText("");
+        settingsButton.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_settings, 0, 0, 0);
         settingsButton.setTextSize(22);
         GradientDrawable settingsBg = new GradientDrawable();
-        settingsBg.setColor(Color.WHITE);
+        settingsBg.setColor(CARD);
         settingsBg.setCornerRadius(dp(16));
         settingsButton.setBackground(settingsBg);
         settingsButton.setContentDescription(ServerService.translate(this, "Configurações"));
@@ -141,7 +160,9 @@ public class MainActivity extends Activity {
         clockRow.setOrientation(LinearLayout.HORIZONTAL);
         clockRow.setGravity(Gravity.CENTER_VERTICAL);
         clockView = text("--:--:--", 30, DARK, true);
-        batteryView = text("🔋 --%", 19, DARK, true);
+        batteryView = text("--%", 19, DARK, true);
+        batteryView.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_battery, 0, 0, 0);
+        batteryView.setCompoundDrawablePadding(dp(6));
         batteryView.setGravity(Gravity.END);
         clockRow.addView(clockView, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
@@ -196,7 +217,7 @@ public class MainActivity extends Activity {
             public void onClick(View v) {
                 if (ServerService.running) {
                     stopService(new Intent(MainActivity.this, ServerService.class));
-                    Toast.makeText(MainActivity.this, "Servidor desligado", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(MainActivity.this, ServerService.translate(MainActivity.this, "Servidor desligado"), Toast.LENGTH_SHORT).show();
                 } else {
                     Intent intent = new Intent(MainActivity.this, ServerService.class);
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -204,7 +225,7 @@ public class MainActivity extends Activity {
                     } else {
                         startService(intent);
                     }
-                    Toast.makeText(MainActivity.this, "Ligando servidor…", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(MainActivity.this, ServerService.translate(MainActivity.this, "Ligando servidor…"), Toast.LENGTH_SHORT).show();
                 }
                 handler.postDelayed(new Runnable() {
                     @Override
@@ -221,7 +242,7 @@ public class MainActivity extends Activity {
             @Override
             public void onClick(View v) {
                 if (!ServerService.running) {
-                    Toast.makeText(MainActivity.this, "Ligue o servidor primeiro", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(MainActivity.this, ServerService.translate(MainActivity.this, "Ligue o servidor primeiro"), Toast.LENGTH_SHORT).show();
                     return;
                 }
                 startActivity(new Intent(Intent.ACTION_VIEW,
@@ -239,6 +260,14 @@ public class MainActivity extends Activity {
         accessView.setTextIsSelectable(true);
         accessCard.addView(accessView);
         root.addView(accessCard);
+
+        // Aba Armazenamento
+        LinearLayout storageTabRoot = new LinearLayout(this);
+        storageTabRoot.setOrientation(LinearLayout.VERTICAL);
+        storageTabRoot.setPadding(pad, pad, pad, dp(110));
+        storageTabRoot.setBackgroundColor(BG);
+        storageTabRoot.addView(text("Armazenamento", 27, DARK, true));
+        java.util.List<LinearLayout> backupTabCards = new java.util.ArrayList<>();
 
         // Escolha do armazenamento
         LinearLayout choiceCard = card();
@@ -258,11 +287,11 @@ public class MainActivity extends Activity {
                 buildStorageOptions();
                 buildProtectedList();
                 refreshStorage();
-                Toast.makeText(MainActivity.this, "Lista atualizada", Toast.LENGTH_SHORT).show();
+                Toast.makeText(MainActivity.this, ServerService.translate(MainActivity.this, "Lista atualizada"), Toast.LENGTH_SHORT).show();
             }
         });
         choiceCard.addView(refreshStorages);
-        root.addView(choiceCard);
+        storageTabRoot.addView(choiceCard);
 
         // Pastas com senha
         LinearLayout protectedCard = card();
@@ -275,12 +304,12 @@ public class MainActivity extends Activity {
         protectedListView = new LinearLayout(this);
         protectedListView.setOrientation(LinearLayout.VERTICAL);
         protectedCard.addView(protectedListView);
-        root.addView(protectedCard);
+        storageTabRoot.addView(protectedCard);
 
 
         // Backup automático
         LinearLayout backupCard = card();
-        backupCard.addView(text("🛡️ Backup automático", 20, DARK, true));
+        backupCard.addView(text("Backup automático", 20, DARK, true));
         TextView backupNote = text("Copia a pasta de origem para um ou mais armazenamentos "
                 + "(pendrive, cartão SD, HD externo — pode ser por hub USB), só o que mudou, "
                 + "sem apagar nada dos destinos.", 15, MUTED, false);
@@ -316,7 +345,7 @@ public class MainActivity extends Activity {
             }
         });
         backupCard.addView(backupConfig);
-        root.addView(backupCard);
+        backupTabCards.add(backupCard);
 
         TextView note = text("Dicas: mantenha o Dispositivo Android ligado, na tomada e conectado ao Wi-Fi. "
                 + "O Dispositivo que vai acessar precisa estar na mesma rede. Se o Android fechar o app, "
@@ -331,7 +360,7 @@ public class MainActivity extends Activity {
         final LinearLayout splash = new LinearLayout(this);
         splash.setOrientation(LinearLayout.VERTICAL);
         splash.setGravity(Gravity.CENTER);
-        splash.setBackgroundColor(Color.WHITE);
+        splash.setBackgroundColor(BG);
         splash.setPadding(pad, pad, pad, pad);
 
         ImageView splashIcon = new ImageView(this);
@@ -355,8 +384,10 @@ public class MainActivity extends Activity {
         LinearLayout backupRoot = new LinearLayout(this);
         backupRoot.setOrientation(LinearLayout.VERTICAL);
         backupRoot.setPadding(pad, pad, pad, dp(110));
-        backupRoot.setBackgroundColor(Color.rgb(238, 240, 250));
-        backupRoot.addView(text("📲 Fazer backup", 27, DARK, true));
+        backupRoot.setBackgroundColor(BG);
+        backupRoot.addView(text("Backup", 27, DARK, true));
+        for (LinearLayout c : backupTabCards) backupRoot.addView(c);
+        backupRoot.addView(text("Backup para outro servidor", 22, DARK, true));
         TextView backupIntro = text("Conecte este Dispositivo a outro Dispositivo Android "
                 + "com o Meu Android NAS rodando como servidor e faça backup automático "
                 + "pra ele, sem precisar do navegador.", 15, MUTED, false);
@@ -445,6 +476,9 @@ public class MainActivity extends Activity {
         clientActionCard.addView(clientNow);
         backupRoot.addView(clientActionCard);
 
+        final ScrollView storageScroll = new ScrollView(this);
+        storageScroll.addView(storageTabRoot);
+        storageScroll.setVisibility(View.GONE);
         final ScrollView backupScroll = new ScrollView(this);
         backupScroll.addView(backupRoot);
         backupScroll.setVisibility(View.GONE);
@@ -454,11 +488,18 @@ public class MainActivity extends Activity {
         tabBar.setOrientation(LinearLayout.HORIZONTAL);
         tabBar.setPadding(dp(14), dp(10), dp(14), dp(14));
         GradientDrawable tabBg = new GradientDrawable();
-        tabBg.setColor(Color.WHITE);
+        tabBg.setColor(CARD);
         tabBg.setCornerRadius(dp(24));
         tabBar.setBackground(tabBg);
-        final Button serverTab = button("🖥️ Servidor", true);
-        final Button backupTab = button("📲 Backup", false);
+        final Button serverTab = button("Início", true);
+        final Button storageTab = button("Armazenamento", false);
+        final Button backupTab = button("Backup", false);
+        serverTab.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_home, 0, 0, 0);
+        storageTab.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_storage, 0, 0, 0);
+        backupTab.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_backup, 0, 0, 0);
+        serverTab.setCompoundDrawablePadding(dp(6));
+        storageTab.setCompoundDrawablePadding(dp(6));
+        backupTab.setCompoundDrawablePadding(dp(6));
         LinearLayout.LayoutParams tabParams = new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         tabParams.topMargin = 0;
@@ -468,7 +509,13 @@ public class MainActivity extends Activity {
         tabParams2.topMargin = 0;
         tabParams2.leftMargin = dp(10);
         backupTab.setLayoutParams(tabParams2);
+        LinearLayout.LayoutParams tabParams3 = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        tabParams3.topMargin = 0;
+        tabParams3.leftMargin = dp(10);
+        storageTab.setLayoutParams(tabParams3);
         tabBar.addView(serverTab);
+        tabBar.addView(storageTab);
         tabBar.addView(backupTab);
         final FrameLayout.LayoutParams tabBarParams = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT);
@@ -476,30 +523,26 @@ public class MainActivity extends Activity {
         tabBarParams.leftMargin = dp(16);
         tabBarParams.rightMargin = dp(16);
         tabBarParams.bottomMargin = dp(16);
-        serverTab.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                backupScroll.setVisibility(View.GONE);
-                serverTab.setBackgroundColor(GREEN);
-                serverTab.setTextColor(Color.WHITE);
-                backupTab.setBackgroundColor(Color.rgb(242, 245, 248));
-                backupTab.setTextColor(DARK);
-            }
-        });
-        backupTab.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                backupScroll.setVisibility(View.VISIBLE);
-                backupTab.setBackgroundColor(GREEN);
-                backupTab.setTextColor(Color.WHITE);
-                serverTab.setBackgroundColor(Color.rgb(242, 245, 248));
-                serverTab.setTextColor(DARK);
-                refreshClientUi();
-            }
-        });
+        final Button[] tabs = {serverTab, storageTab, backupTab};
+        final ScrollView[] pages = {scroll, storageScroll, backupScroll};
+        for (int i = 0; i < tabs.length; i++) {
+            final int idx = i;
+            tabs[i].setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    for (int j = 0; j < tabs.length; j++) {
+                        pages[j].setVisibility(j == idx ? View.VISIBLE : View.GONE);
+                        tabs[j].setBackgroundColor(j == idx ? GREEN : SOFT);
+                        tabs[j].setTextColor(j == idx ? Color.WHITE : DARK);
+                    }
+                    if (idx == 2) refreshClientUi();
+                }
+            });
+        }
 
         final FrameLayout frame = new FrameLayout(this);
         frame.addView(scroll);
+        frame.addView(storageScroll);
         frame.addView(backupScroll);
         frame.addView(tabBar, tabBarParams);
         frame.addView(splash, new FrameLayout.LayoutParams(
@@ -557,7 +600,7 @@ public class MainActivity extends Activity {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.WHITE);
+        bg.setColor(CARD);
         bg.setCornerRadius(dp(24));
         card.setBackground(bg);
         card.setPadding(dp(20), dp(18), dp(20), dp(18));
@@ -591,8 +634,8 @@ public class MainActivity extends Activity {
             bg.setColor(GREEN);
             button.setTextColor(Color.WHITE);
         } else {
-            bg.setColor(Color.rgb(242, 245, 248));
-            bg.setStroke(dp(1), Color.rgb(220, 226, 235));
+            bg.setColor(SOFT);
+            bg.setStroke(dp(1), darkMode ? Color.rgb(45,60,48) : Color.rgb(215,228,215));
             button.setTextColor(DARK);
         }
         button.setBackground(bg);
@@ -607,7 +650,8 @@ public class MainActivity extends Activity {
         final String[] options = {
                 ServerService.translate(this, "Idioma") + "  🇧🇷 🇺🇸 🇪🇸",
                 ServerService.translate(this, "Criar senha de acesso"),
-                ServerService.translate(this, "Verificar atualizações")
+                ServerService.translate(this, "Verificar atualizações"),
+                ServerService.translate(this, darkMode ? "Modo claro" : "Modo escuro")
         };
         new AlertDialog.Builder(this)
                 .setTitle(ServerService.translate(this, "Configurações"))
@@ -616,6 +660,10 @@ public class MainActivity extends Activity {
                     public void onClick(DialogInterface dialog, int which) {
                         if (which == 0) {
                             showLanguageDialog();
+                        } else if (which == 3) {
+                            getSharedPreferences("nas", MODE_PRIVATE).edit()
+                                    .putBoolean("tema_escuro", !darkMode).apply();
+                            recreate();
                         } else if (which == 2) {
                             checkForUpdates(true);
                         } else {
@@ -782,7 +830,7 @@ public class MainActivity extends Activity {
         if (backupStatusView == null) return;
         boolean enabled = ServerService.backupEnabled(this);
         backupStatusView.setText(ServerService.translate(this,
-                (enabled ? "✅ Backup ativado" : "⏸️ Backup desativado") + "\n"
+                (enabled ? "Backup ativado" : "Backup desativado") + "\n"
                         + ServerService.backupStatus(this)));
         if (backupToggleButton != null) {
             backupToggleButton.setText(ServerService.translate(this,
@@ -791,7 +839,7 @@ public class MainActivity extends Activity {
     }
 
     private void showBackupConfig() {
-        final String[] items = {"Pasta de origem", "Destinos do backup", "Intervalo do backup"};
+        final String[] items = {ServerService.translate(this, "Pasta de origem"), ServerService.translate(this, "Destinos do backup"), ServerService.translate(this, "Intervalo do backup")};
         new AlertDialog.Builder(this)
                 .setTitle(ServerService.translate(this, "Configurar backup"))
                 .setItems(items, new DialogInterface.OnClickListener() {
@@ -809,7 +857,7 @@ public class MainActivity extends Activity {
         File internal = Environment.getExternalStorageDirectory();
         final java.util.List<String> labels = new java.util.ArrayList<>();
         final java.util.List<String> paths = new java.util.ArrayList<>();
-        labels.add("Armazenamento do Dispositivo Android (tudo)");
+        labels.add(ServerService.translate(this, "Armazenamento do Dispositivo Android (tudo)"));
         paths.add(internal.getAbsolutePath());
         File[] children = internal.listFiles();
         if (children != null) {
@@ -928,7 +976,7 @@ public class MainActivity extends Activity {
         if (clientStatusView == null) return;
         boolean enabled = ServerService.clientBackupEnabled(this);
         clientStatusView.setText(ServerService.translate(this,
-                (enabled ? "✅ Backup automático ativado" : "⏸️ Backup automático desativado")
+                (enabled ? "Backup automático ativado" : "Backup automático desativado")
                         + "\n" + ServerService.clientBackupStatus(this)));
         if (clientToggleButton != null) {
             clientToggleButton.setText(ServerService.translate(this,
@@ -945,7 +993,7 @@ public class MainActivity extends Activity {
         File internal = Environment.getExternalStorageDirectory();
         final java.util.List<String> labels = new java.util.ArrayList<>();
         final java.util.List<String> paths = new java.util.ArrayList<>();
-        labels.add("Armazenamento deste Dispositivo (tudo)");
+        labels.add(ServerService.translate(this, "Armazenamento deste Dispositivo (tudo)"));
         paths.add(internal.getAbsolutePath());
         File[] children = internal.listFiles();
         if (children != null) {
@@ -1052,7 +1100,7 @@ public class MainActivity extends Activity {
                     buildProtectedList();
                     refreshStorage();
                     Toast.makeText(MainActivity.this,
-                            "Armazenamento alterado: " + volume[0], Toast.LENGTH_LONG).show();
+                            ServerService.translate(MainActivity.this, "Armazenamento alterado: ") + ServerService.translate(MainActivity.this, volume[0]), Toast.LENGTH_LONG).show();
                 }
             });
             group.addView(radio);
@@ -1086,7 +1134,9 @@ public class MainActivity extends Activity {
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setPadding(0, dp(6), 0, dp(6));
-            TextView name = text((locked ? "🔒 " : "📁 ") + rel, 16, DARK, false);
+            TextView name = text(rel, 16, DARK, false);
+            name.setCompoundDrawablesWithIntrinsicBounds(locked ? R.drawable.ic_lock : R.drawable.ic_storage, 0, 0, 0);
+            name.setCompoundDrawablePadding(dp(8));
             row.addView(name, new LinearLayout.LayoutParams(
                     0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
             Button action = new Button(this);
@@ -1102,37 +1152,36 @@ public class MainActivity extends Activity {
                 @Override
                 public void onClick(View v) {
                     if (locked) {
-                        askPassword("Tirar a senha de “" + rel + "”",
-                                "Digite a senha atual da pasta.", new PasswordCallback() {
+                        askPassword(ServerService.translate(MainActivity.this, "Tirar a senha de “") + rel + "”",
+                                ServerService.translate(MainActivity.this, "Digite a senha atual da pasta."), new PasswordCallback() {
                                     @Override
                                     public void onPassword(String password) {
                                         if (ServerService.removeFolderPassword(
                                                 MainActivity.this, rel, password)) {
                                             Toast.makeText(MainActivity.this,
-                                                    "Senha removida de " + rel, Toast.LENGTH_SHORT).show();
+                                                    ServerService.translate(MainActivity.this, "Senha removida de ") + rel, Toast.LENGTH_SHORT).show();
                                             buildProtectedList();
                                         } else {
                                             Toast.makeText(MainActivity.this,
-                                                    "Senha incorreta", Toast.LENGTH_SHORT).show();
+                                                    ServerService.translate(MainActivity.this, "Senha incorreta"), Toast.LENGTH_SHORT).show();
                                         }
                                     }
                                 });
                     } else {
-                        askPassword("Colocar senha em “" + rel + "”",
-                                "Crie uma senha para esta pasta. Guarde bem: sem ela, "
-                                        + "a pasta continua bloqueada na rede.",
+                        askPassword(ServerService.translate(MainActivity.this, "Colocar senha em “") + rel + "”",
+                                ServerService.translate(MainActivity.this, "Crie uma senha para esta pasta. Guarde bem: sem ela, a pasta continua bloqueada na rede."),
                                 new PasswordCallback() {
                                     @Override
                                     public void onPassword(String password) {
                                         if (password.length() < 4) {
                                             Toast.makeText(MainActivity.this,
-                                                    "Use pelo menos 4 caracteres", Toast.LENGTH_SHORT).show();
+                                                    ServerService.translate(MainActivity.this, "Use pelo menos 4 caracteres"), Toast.LENGTH_SHORT).show();
                                             return;
                                         }
                                         ServerService.setFolderPassword(
                                                 MainActivity.this, rel, password);
                                         Toast.makeText(MainActivity.this,
-                                                "Pasta " + rel + " protegida 🔒", Toast.LENGTH_SHORT).show();
+                                                ServerService.translate(MainActivity.this, "Pasta ") + rel + ServerService.translate(MainActivity.this, " protegida"), Toast.LENGTH_SHORT).show();
                                         buildProtectedList();
                                     }
                                 });
@@ -1154,7 +1203,7 @@ public class MainActivity extends Activity {
     private void askPassword(String title, String message, final PasswordCallback callback) {
         final EditText input = new EditText(this);
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        input.setHint("Senha");
+        input.setHint(ServerService.translate(this, "Senha"));
         int pad = dp(20);
         LinearLayout wrapper = new LinearLayout(this);
         wrapper.setPadding(pad, dp(8), pad, 0);
@@ -1164,13 +1213,13 @@ public class MainActivity extends Activity {
                 .setTitle(title)
                 .setMessage(message)
                 .setView(wrapper)
-                .setPositiveButton("Confirmar", new DialogInterface.OnClickListener() {
+                .setPositiveButton(ServerService.translate(this, "Confirmar"), new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
                         callback.onPassword(input.getText().toString());
                     }
                 })
-                .setNegativeButton("Cancelar", null)
+                .setNegativeButton(ServerService.translate(this, "Cancelar"), null)
                 .show();
     }
 
@@ -1178,7 +1227,7 @@ public class MainActivity extends Activity {
     private void requestFileAccess() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             if (Environment.isExternalStorageManager()) {
-                Toast.makeText(this, "Acesso aos arquivos já permitido", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, ServerService.translate(this, "Acesso aos arquivos já permitido"), Toast.LENGTH_SHORT).show();
                 return;
             }
             try {
@@ -1223,7 +1272,7 @@ public class MainActivity extends Activity {
                 int percent = scale > 0 ? Math.round(level * 100f / scale) : -1;
                 boolean charging = status == BatteryManager.BATTERY_STATUS_CHARGING
                         || status == BatteryManager.BATTERY_STATUS_FULL;
-                batteryView.setText((charging ? "🔌 " : "🔋 ") + percent + "%"
+                batteryView.setText((charging ? "" : "") + percent + "%"
                         + (charging ? "\n" + ServerService.translate(this, "carregando") : ""));
             }
         } catch (Exception ignored) {
@@ -1257,10 +1306,10 @@ public class MainActivity extends Activity {
         }
 
         String host = ip.isEmpty() ? "IP-do-Dispositivo-Android" : ip;
-        accessView.setText(ServerService.translate(this, "🌐 Site no navegador do Dispositivo:\nhttp://" + host + ":" + ServerService.PORT
-                + "\n\n🪟 Windows (Explorador de Arquivos → Mapear unidade de rede):\nhttp://"
+        accessView.setText(ServerService.translate(this, "Site no navegador do Dispositivo:\nhttp://" + host + ":" + ServerService.PORT
+                + "\n\nWindows (Explorador de Arquivos → Mapear unidade de rede):\nhttp://"
                 + host + ":" + ServerService.PORT + "/dav"
-                + "\n\n📱 Gerenciador de arquivos do celular (FTP ou WebDAV, em “armazenamento de rede/remoto”):\nftp://"
+                + "\n\nGerenciador de arquivos do celular (FTP ou WebDAV, em “armazenamento de rede/remoto”):\nftp://"
                 + host + ":" + ServerService.FTP_PORT
                 + "\n\nUsuário: nas · Senha: o PIN acima"));
     }
@@ -1353,7 +1402,7 @@ public class MainActivity extends Activity {
             float inset = stroke / 2f + dp(4);
             RectF oval = new RectF(inset, inset, size - inset, size - inset);
             ringPaint.setStrokeWidth(stroke);
-            ringPaint.setColor(Color.rgb(232, 236, 244));
+            ringPaint.setColor(darkMode ? Color.rgb(40,52,42) : Color.rgb(226,238,226));
             canvas.drawArc(oval, 0, 360, false, ringPaint);
             ringPaint.setColor(percent >= 90 ? Color.rgb(217, 119, 6) : GREEN);
             canvas.drawArc(oval, -90, percent * 3.6f, false, ringPaint);
