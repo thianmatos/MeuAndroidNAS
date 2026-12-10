@@ -572,6 +572,8 @@ public class MainActivity extends Activity {
 
         // ----- Modo Mine (servidor Minecraft Bedrock) -----
         final ScrollView mineScroll = new ScrollView(this);
+        mineScroll.setBackgroundColor(BG);
+        mineScroll.setFillViewport(true);
         if (mineMode) {
             LinearLayout mineRoot = new LinearLayout(this);
             mineRoot.setOrientation(LinearLayout.VERTICAL);
