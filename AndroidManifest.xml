@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.christian.servidortablet"
-    android:versionCode="21"
-    android:versionName="6.0">
+    android:versionCode="22"
+    android:versionName="6.1">
 
     <uses-sdk
         android:minSdkVersion="23"
@@ -28,7 +28,8 @@
         android:theme="@android:style/Theme.Material.NoActionBar"
         android:usesCleartextTraffic="true"
         android:requestLegacyExternalStorage="true"
-        android:allowBackup="true">
+        android:allowBackup="true"
+        android:extractNativeLibs="true">
 
         <activity
             android:name=".MainActivity"
