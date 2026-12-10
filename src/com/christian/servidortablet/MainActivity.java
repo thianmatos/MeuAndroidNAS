@@ -124,7 +124,7 @@ public class MainActivity extends Activity {
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
         ImageView headerIcon = new ImageView(this);
-        int iconId = getResources().getIdentifier("splash_icon", "drawable", getPackageName());
+        int iconId = darkMode ? R.drawable.splash_icon_dark : R.drawable.splash_icon;
         if (iconId != 0) headerIcon.setImageResource(iconId);
         header.addView(headerIcon, new LinearLayout.LayoutParams(dp(58), dp(58)));
         LinearLayout headerTexts = new LinearLayout(this);
@@ -528,20 +528,40 @@ public class MainActivity extends Activity {
         tabBarParams.bottomMargin = dp(16);
         final Button[] tabs = {serverTab, storageTab, backupTab};
         final ScrollView[] pages = {scroll, storageScroll, backupScroll};
+        final int[] tabIcons = {R.drawable.ic_home, R.drawable.ic_storage, R.drawable.ic_backup};
+        final String[] tabLabels = {
+                ServerService.translate(this, "Início"),
+                ServerService.translate(this, "Armazenamento"),
+                ServerService.translate(this, "Backup")};
+        final boolean bigScreen = getResources().getDisplayMetrics().widthPixels
+                / getResources().getDisplayMetrics().density >= 600;
+        final java.util.function.IntConsumer selectTab = new java.util.function.IntConsumer() {
+            @Override
+            public void accept(int idx) {
+                for (int j = 0; j < tabs.length; j++) {
+                    boolean selected = j == idx;
+                    pages[j].setVisibility(selected ? View.VISIBLE : View.GONE);
+                    tabs[j].setBackgroundColor(selected ? GREEN : SOFT);
+                    tabs[j].setTextColor(selected ? Color.BLACK : DARK);
+                    tabs[j].setText(bigScreen ? tabLabels[j] : "");
+                    android.graphics.drawable.Drawable icon =
+                            getResources().getDrawable(tabIcons[j]).mutate();
+                    icon.setTint(selected ? Color.BLACK : GREEN);
+                    tabs[j].setCompoundDrawablesWithIntrinsicBounds(null, icon, null, null);
+                }
+                if (idx == 2) refreshClientUi();
+            }
+        };
         for (int i = 0; i < tabs.length; i++) {
             final int idx = i;
             tabs[i].setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
-                    for (int j = 0; j < tabs.length; j++) {
-                        pages[j].setVisibility(j == idx ? View.VISIBLE : View.GONE);
-                        tabs[j].setBackgroundColor(j == idx ? GREEN : SOFT);
-                        tabs[j].setTextColor(j == idx ? Color.WHITE : DARK);
-                    }
-                    if (idx == 2) refreshClientUi();
+                    selectTab.accept(idx);
                 }
             });
         }
+        selectTab.accept(0);
 
         final FrameLayout frame = new FrameLayout(this);
         frame.addView(scroll);
