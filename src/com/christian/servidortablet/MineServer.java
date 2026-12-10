@@ -11,6 +11,9 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
@@ -61,12 +64,18 @@ public class MineServer {
                         return;
                     }
                     File phar = new File(base, "PocketMine-MP.phar");
+                    File marker = new File(base, ".motor-2670");
+                    if (!marker.exists()) {
+                        if (phar.exists()) phar.delete();
+                        marker.createNewFile();
+                    }
                     if (!phar.exists()) {
                         logLine("Baixando o PocketMine-MP...");
-                        download("https://github.com/pmmp/PocketMine-MP/releases/latest/download/"
+                        download("https://github.com/axolotl-pm/PocketMine-MP/releases/latest/download/"
                                 + "PocketMine-MP.phar", phar);
                     }
                     writeConfigs(base);
+                    prepareAuthKeys(base, php, phar);
                     logLine("Ligando o servidor Bedrock na porta 19132...");
                     ProcessBuilder pb = new ProcessBuilder(
                             php.getAbsolutePath(), phar.getAbsolutePath(), "--no-wizard");
@@ -78,6 +87,7 @@ public class MineServer {
                     String line;
                     while ((line = reader.readLine()) != null) {
                         logLine(line);
+                        if (line.contains("Done (")) starting = false;
                     }
                     logLine("Servidor desligado.");
                 } catch (Exception e) {
@@ -88,6 +98,97 @@ public class MineServer {
                 }
             }
         }).start();
+    }
+
+    // O PHP no Android nao resolve nomes (sem resolv.conf); ele procura DNS
+    // em 127.0.0.1. Este repassador escuta ali e encaminha pro 8.8.8.8.
+    private static boolean dnsStarted = false;
+    private static void startDnsForwarder() {
+        if (dnsStarted) return;
+        dnsStarted = true;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    DatagramSocket server = new DatagramSocket(53, InetAddress.getByName("127.0.0.1"));
+                    logLine("Repassador de DNS ativo (127.0.0.1:53).");
+                    byte[] buf = new byte[2048];
+                    while (true) {
+                        DatagramPacket req = new DatagramPacket(buf, buf.length);
+                        server.receive(req);
+                        final byte[] data = new byte[req.getLength()];
+                        System.arraycopy(req.getData(), 0, data, 0, data.length);
+                        final InetAddress from = req.getAddress();
+                        final int fromPort = req.getPort();
+                        new Thread(new Runnable() {
+                            @Override public void run() {
+                                try {
+                                    DatagramSocket up = new DatagramSocket();
+                                    up.setSoTimeout(5000);
+                                    up.send(new DatagramPacket(data, data.length,
+                                            InetAddress.getByName("8.8.8.8"), 53));
+                                    byte[] rbuf = new byte[2048];
+                                    DatagramPacket resp = new DatagramPacket(rbuf, rbuf.length);
+                                    up.receive(resp);
+                                    DatagramSocket back = new DatagramSocket();
+                                    back.send(new DatagramPacket(resp.getData(), resp.getLength(), from, fromPort));
+                                    back.close(); up.close();
+                                } catch (Exception ignored) {}
+                            }
+                        }).start();
+                    }
+                } catch (Exception e) {
+                    logLine("Repassador de DNS nao ligou: " + e.getMessage());
+                }
+            }
+        }).start();
+    }
+
+
+    // O PHP no Android nao resolve DNS, entao o app baixa as chaves de
+    // autenticacao da Mojang (DNS do Android funciona) e ajusta o servidor
+    // pra ler esses arquivos locais em vez de buscar na internet.
+    private static void prepareAuthKeys(File base, File php, File phar) {
+        try {
+            download("https://client.discovery.minecraft-services.net/api/v1.0/discovery/MinecraftPE/builds/1.26.70",
+                    new File(base, "auth-discovery.json"));
+            download("https://authorization.franchise.minecraft-services.net/.well-known/openid-configuration",
+                    new File(base, "auth-openid.json"));
+            download("https://authorization.franchise.minecraft-services.net/.well-known/keys",
+                    new File(base, "auth-keys.json"));
+            logLine("Chaves de autenticacao baixadas pelo app.");
+        } catch (Exception e) {
+            logLine("Nao consegui baixar as chaves de autenticacao: " + e.getMessage());
+        }
+        try {
+            File marker = new File(base, ".auth-local");
+            if (marker.exists()) return;
+            File patch = new File(base, "patch-auth.php");
+            FileOutputStream out = new FileOutputStream(patch);
+            out.write(("<?php\n"
+                    + "$phar = new Phar('PocketMine-MP.phar');\n"
+                    + "$path = 'src/network/mcpe/auth/FetchAuthKeysTask.php';\n"
+                    + "$code = file_get_contents('phar://' . __DIR__ . '/PocketMine-MP.phar/' . $path);\n"
+                    + "$local = \"if(str_contains(\\$url, 'openid-configuration') && file_exists('auth-openid.json')){ return new InternetRequestResult([], file_get_contents('auth-openid.json'), 200); }\"\n"
+                    + " . \"if(str_contains(\\$url, '/.well-known/keys') && file_exists('auth-keys.json')){ return new InternetRequestResult([], file_get_contents('auth-keys.json'), 200); }\"\n"
+                    + " . \"if(str_contains(\\$url, 'discovery/MinecraftPE') && file_exists('auth-discovery.json')){ return new InternetRequestResult([], file_get_contents('auth-discovery.json'), 200); }\";\n"
+                    + "$code = str_replace(\"private static function fetchURL(string \\$url, int \\$expectedCode) : InternetRequestResult{\\n\\t\\ttry{\",\n"
+                    + " \"private static function fetchURL(string \\$url, int \\$expectedCode) : InternetRequestResult{\" . $local . \"try{\", $code);\n"
+                    + "$phar[$path] = $code;\n"
+                    + "echo \"patch ok\\n\";\n").getBytes());
+            out.close();
+            ProcessBuilder pb = new ProcessBuilder(php.getAbsolutePath(),
+                    "-d", "phar.readonly=0", patch.getAbsolutePath());
+            pb.directory(base);
+            pb.redirectErrorStream(true);
+            Process pr = pb.start();
+            BufferedReader r = new BufferedReader(new InputStreamReader(pr.getInputStream()));
+            String line;
+            while ((line = r.readLine()) != null) logLine(line);
+            pr.waitFor();
+            marker.createNewFile();
+        } catch (Exception e) {
+            logLine("Ajuste de autenticacao falhou: " + e.getMessage());
+        }
     }
 
     public static void stop() {
@@ -126,17 +227,38 @@ public class MineServer {
                     + "difficulty=normal\n"
                     + "max-players=10\n"
                     + "online-mode=false\n"
+                    + "xbox-auth=false\n"
                     + "white-list=false\n"
                     + "level-name=world\n"
                     + "view-distance=6\n").getBytes());
             out.close();
         }
-        File yml = new File(base, "pocketmine.yml");
-        if (!yml.exists()) {
-            FileOutputStream out = new FileOutputStream(yml);
-            out.write("settings:\n  language: por\n".getBytes());
-            out.close();
+        String propsText = readFile(props);
+        propsText = propsText.replaceAll("(?m)^xbox-auth=.*$", "xbox-auth=false");
+        if (!propsText.contains("xbox-auth=")) propsText += "xbox-auth=false\n";
+        propsText = propsText.replaceAll("(?m)^enable-query=.*$", "enable-query=false");
+        if (!propsText.contains("enable-query=")) propsText += "enable-query=false\n";
+        String bindIp = ServerService.localAddress();
+        if (!bindIp.isEmpty()) {
+            propsText = propsText.replaceAll("(?m)^server-ip=.*$", "server-ip=" + bindIp);
+            if (!propsText.contains("server-ip=")) propsText += "server-ip=" + bindIp + "\n";
         }
+        FileOutputStream pout = new FileOutputStream(props);
+        pout.write(propsText.getBytes());
+        pout.close();
+        // Configuracao local (rede Wi-Fi de casa): NetherNet puro na 19132,
+        // sem RakNet/query disputando a porta UDP, anunciando o IP local.
+        String lanIp = ServerService.localAddress();
+        File yml = new File(base, "pocketmine.yml");
+        FileOutputStream out = new FileOutputStream(yml);
+        out.write(("transport:\n"
+                + "  name: nethernet\n"
+                + "  nethernet:\n"
+                + "    ice-udp-mux: true\n"
+                + "    port-range: [19134, 19134]\n"
+                + "    mtu: 1000\n"
+                + "debug:\n  level: 2\n").getBytes());
+        out.close();
         new File(base, "plugins").mkdirs();
         new File(base, "worlds").mkdirs();
         new File(base, "resource_packs").mkdirs();
