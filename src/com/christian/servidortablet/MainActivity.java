@@ -65,6 +65,9 @@ public class MainActivity extends Activity {
     private Button permissionButton;
     private LinearLayout storageOptionsView;
     private LinearLayout protectedListView;
+    private TextView backupStatusView;
+    private Button backupToggleButton;
+    private int lastVolumeCount = -1;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable refresher = new Runnable() {
@@ -265,6 +268,47 @@ public class MainActivity extends Activity {
         protectedListView.setOrientation(LinearLayout.VERTICAL);
         protectedCard.addView(protectedListView);
         root.addView(protectedCard);
+
+
+        // Backup automático
+        LinearLayout backupCard = card();
+        backupCard.addView(text("🛡️ Backup automático", 20, DARK, true));
+        TextView backupNote = text("Copia a pasta de origem para um ou mais armazenamentos "
+                + "(pendrive, cartão SD, HD externo — pode ser por hub USB), só o que mudou, "
+                + "sem apagar nada dos destinos.", 15, MUTED, false);
+        backupNote.setPadding(0, dp(8), 0, dp(8));
+        backupCard.addView(backupNote);
+        backupStatusView = text("", 15, MUTED, false);
+        backupCard.addView(backupStatusView);
+        backupToggleButton = button("Ativar backup", true);
+        backupToggleButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                boolean enable = !ServerService.backupEnabled(MainActivity.this);
+                ServerService.setBackupEnabled(MainActivity.this, enable);
+                if (enable) ServerService.runBackupAsync(MainActivity.this);
+                refreshBackupUi();
+            }
+        });
+        backupCard.addView(backupToggleButton);
+        Button backupNow = button("Fazer backup agora", false);
+        backupNow.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                ServerService.runBackupAsync(MainActivity.this);
+                refreshBackupUi();
+            }
+        });
+        backupCard.addView(backupNow);
+        Button backupConfig = button("Configurar backup", false);
+        backupConfig.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showBackupConfig();
+            }
+        });
+        backupCard.addView(backupConfig);
+        root.addView(backupCard);
 
         TextView note = text("Dicas: mantenha o Dispositivo Android ligado, na tomada e conectado ao Wi-Fi. "
                 + "O Dispositivo que vai acessar precisa estar na mesma rede. Se o Android fechar o app, "
@@ -575,6 +619,134 @@ public class MainActivity extends Activity {
         }
     }
 
+
+    private void refreshBackupUi() {
+        if (backupStatusView == null) return;
+        boolean enabled = ServerService.backupEnabled(this);
+        backupStatusView.setText(ServerService.translate(this,
+                (enabled ? "✅ Backup ativado" : "⏸️ Backup desativado") + "\n"
+                        + ServerService.backupStatus(this)));
+        if (backupToggleButton != null) {
+            backupToggleButton.setText(ServerService.translate(this,
+                    enabled ? "Desativar backup" : "Ativar backup"));
+        }
+    }
+
+    private void showBackupConfig() {
+        final String[] items = {"Pasta de origem", "Destinos do backup", "Intervalo do backup"};
+        new AlertDialog.Builder(this)
+                .setTitle(ServerService.translate(this, "Configurar backup"))
+                .setItems(items, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        if (which == 0) showBackupSource();
+                        else if (which == 1) showBackupDestinations();
+                        else showBackupInterval();
+                    }
+                })
+                .show();
+    }
+
+    private void showBackupSource() {
+        File internal = Environment.getExternalStorageDirectory();
+        final java.util.List<String> labels = new java.util.ArrayList<>();
+        final java.util.List<String> paths = new java.util.ArrayList<>();
+        labels.add("Armazenamento do Dispositivo Android (tudo)");
+        paths.add(internal.getAbsolutePath());
+        File[] children = internal.listFiles();
+        if (children != null) {
+            Arrays.sort(children, new Comparator<File>() {
+                @Override
+                public int compare(File a, File b) {
+                    return a.getName().compareToIgnoreCase(b.getName());
+                }
+            });
+            for (File child : children) {
+                if (child.isDirectory() && !child.getName().startsWith(".")) {
+                    labels.add(child.getName());
+                    paths.add(child.getAbsolutePath());
+                }
+            }
+        }
+        int checked = Math.max(0, paths.indexOf(ServerService.backupSource(this)));
+        new AlertDialog.Builder(this)
+                .setTitle(ServerService.translate(this, "Pasta de origem"))
+                .setSingleChoiceItems(labels.toArray(new String[0]), checked,
+                        new DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(DialogInterface dialog, int which) {
+                                ServerService.setBackupSource(MainActivity.this, paths.get(which));
+                                dialog.dismiss();
+                                refreshBackupUi();
+                            }
+                        })
+                .setNegativeButton(ServerService.translate(this, "Cancelar"), null)
+                .show();
+    }
+
+    private void showBackupDestinations() {
+        final java.util.List<String> labels = new java.util.ArrayList<>();
+        final java.util.List<String> paths = new java.util.ArrayList<>();
+        for (String[] volume : ServerService.storageVolumes(this)) {
+            if (volume[1].isEmpty() || ServerService.ROOT_ALL.equals(volume[1])) continue;
+            labels.add(volume[0]);
+            paths.add(volume[1]);
+        }
+        if (paths.isEmpty()) {
+            Toast.makeText(this, ServerService.translate(this,
+                    "Nenhum armazenamento removível conectado agora"), Toast.LENGTH_LONG).show();
+            return;
+        }
+        java.util.List<String> current = ServerService.backupDestinations(this);
+        final boolean[] checked = new boolean[paths.size()];
+        for (int i = 0; i < paths.size(); i++) checked[i] = current.contains(paths.get(i));
+        new AlertDialog.Builder(this)
+                .setTitle(ServerService.translate(this, "Destinos do backup"))
+                .setMultiChoiceItems(labels.toArray(new String[0]), checked,
+                        new DialogInterface.OnMultiChoiceClickListener() {
+                            @Override
+                            public void onClick(DialogInterface dialog, int which, boolean isChecked) {
+                                checked[which] = isChecked;
+                            }
+                        })
+                .setPositiveButton(ServerService.translate(this, "Salvar"),
+                        new DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(DialogInterface dialog, int which) {
+                                java.util.List<String> chosen = new java.util.ArrayList<>();
+                                for (int i = 0; i < paths.size(); i++) {
+                                    if (checked[i]) chosen.add(paths.get(i));
+                                }
+                                ServerService.setBackupDestinations(MainActivity.this, chosen);
+                                refreshBackupUi();
+                            }
+                        })
+                .setNegativeButton(ServerService.translate(this, "Cancelar"), null)
+                .show();
+    }
+
+    private void showBackupInterval() {
+        final int[] hours = {1, 6, 12, 24, 72};
+        String[] labels = new String[hours.length];
+        int checked = 3;
+        for (int i = 0; i < hours.length; i++) {
+            labels[i] = ServerService.translate(this, "A cada ") + hours[i] + "h";
+            if (hours[i] == ServerService.backupIntervalHours(this)) checked = i;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(ServerService.translate(this, "Intervalo do backup"))
+                .setSingleChoiceItems(labels, checked, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        ServerService.setBackupIntervalHours(MainActivity.this, hours[which]);
+                        dialog.dismiss();
+                        refreshBackupUi();
+                    }
+                })
+                .setNegativeButton(ServerService.translate(this, "Cancelar"), null)
+                .show();
+    }
+
     private void showLanguageDialog() {
         final String[] labels = {"🇧🇷 Português", "🇺🇸 English", "🇪🇸 Español"};
         final String[] codes = {"pt", "en", "es"};
@@ -771,6 +943,13 @@ public class MainActivity extends Activity {
     }
 
     private void refreshUi() {
+        refreshBackupUi();
+        int volumeCount = ServerService.storageVolumes(this).size();
+        if (lastVolumeCount >= 0 && volumeCount != lastVolumeCount) {
+            buildStorageOptions();
+            buildProtectedList();
+        }
+        lastVolumeCount = volumeCount;
         if (statusView == null) return;
         SimpleDateFormat clockFormat = new SimpleDateFormat("HH:mm:ss", Locale.forLanguageTag("pt-BR"));
         String lang = ServerService.language(this);
