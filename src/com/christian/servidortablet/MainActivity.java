@@ -56,6 +56,10 @@ public class MainActivity extends Activity {
     private static int CARD = Color.WHITE;
     private static int SOFT = Color.rgb(238, 245, 238);
     private static boolean darkMode = false;
+    private boolean mineMode = false;
+    private TextView mineStatusView;
+    private TextView mineLogView;
+    private Button mineToggleButton;
 
     private TextView statusView;
     private TextView addressView;
@@ -86,6 +90,7 @@ public class MainActivity extends Activity {
         @Override
         public void run() {
             refreshUi();
+            if (mineMode) refreshMineUi();
             handler.postDelayed(this, 1000);
         }
     };
@@ -94,6 +99,7 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         darkMode = getSharedPreferences("nas", MODE_PRIVATE).getBoolean("tema_escuro", false);
+        mineMode = getSharedPreferences("nas", MODE_PRIVATE).getBoolean("modo_mine", false);
         if (darkMode) {
             DARK = Color.rgb(240, 247, 240);
             MUTED = Color.rgb(160, 175, 165);
@@ -124,14 +130,14 @@ public class MainActivity extends Activity {
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
         ImageView headerIcon = new ImageView(this);
-        int iconId = darkMode ? R.drawable.splash_icon_dark : R.drawable.splash_icon;
+        int iconId = mineMode ? R.drawable.mine_icon : (darkMode ? R.drawable.splash_icon_dark : R.drawable.splash_icon);
         if (iconId != 0) headerIcon.setImageResource(iconId);
         header.addView(headerIcon, new LinearLayout.LayoutParams(dp(58), dp(58)));
         LinearLayout headerTexts = new LinearLayout(this);
         headerTexts.setOrientation(LinearLayout.VERTICAL);
         headerTexts.setPadding(dp(14), 0, 0, 0);
-        TextView title = text("Meu Android NAS", 27, DARK, true);
-        TextView subtitle = text("Seus arquivos na sua rede Wi-Fi", 15, MUTED, false);
+        TextView title = text(mineMode ? "Meu Android Mine" : "Meu Android NAS", 27, DARK, true);
+        TextView subtitle = text(mineMode ? "Servidor Minecraft Bedrock local" : "Seus arquivos na sua rede Wi-Fi", 15, MUTED, false);
         headerTexts.addView(title);
         headerTexts.addView(subtitle);
         header.addView(headerTexts, new LinearLayout.LayoutParams(
@@ -370,7 +376,7 @@ public class MainActivity extends Activity {
         splashIcon.setLayoutParams(iconParams);
         splash.addView(splashIcon);
 
-        TextView splashTitle = text("Meu Android NAS", 30, DARK, true);
+        TextView splashTitle = text(mineMode ? "Meu Android Mine" : "Meu Android NAS", 30, DARK, true);
         splashTitle.setGravity(Gravity.CENTER);
         splashTitle.setPadding(0, dp(24), 0, dp(8));
         splash.addView(splashTitle);
@@ -563,11 +569,100 @@ public class MainActivity extends Activity {
         }
         selectTab.accept(0);
 
+
+        // ----- Modo Mine (servidor Minecraft Bedrock) -----
+        final ScrollView mineScroll = new ScrollView(this);
+        if (mineMode) {
+            LinearLayout mineRoot = new LinearLayout(this);
+            mineRoot.setOrientation(LinearLayout.VERTICAL);
+            mineRoot.setPadding(pad, pad, pad, pad);
+            mineRoot.setBackgroundColor(BG);
+            LinearLayout mineHeader = new LinearLayout(this);
+            mineHeader.setOrientation(LinearLayout.HORIZONTAL);
+            mineHeader.setGravity(Gravity.CENTER_VERTICAL);
+            ImageView mineIcon = new ImageView(this);
+            mineIcon.setImageResource(R.drawable.mine_icon);
+            mineHeader.addView(mineIcon, new LinearLayout.LayoutParams(dp(58), dp(58)));
+            LinearLayout mineTexts = new LinearLayout(this);
+            mineTexts.setOrientation(LinearLayout.VERTICAL);
+            mineTexts.setPadding(dp(14), 0, 0, 0);
+            mineTexts.addView(text("Meu Android Mine", 27, DARK, true));
+            mineTexts.addView(text("Servidor Minecraft Bedrock local", 15, MUTED, false));
+            mineHeader.addView(mineTexts, new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            Button mineSettings = new Button(this);
+            mineSettings.setText("");
+            mineSettings.setBackgroundColor(SOFT);
+            mineSettings.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_settings, 0, 0, 0);
+            mineSettings.setPadding(dp(14), dp(10), dp(14), dp(10));
+            mineSettings.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    showSettings();
+                }
+            });
+            mineHeader.addView(mineSettings);
+            mineRoot.addView(mineHeader);
+
+            LinearLayout mineCard = card();
+            mineCard.addView(text("Servidor Bedrock", 20, DARK, true));
+            mineStatusView = text("Desligado", 16, MUTED, false);
+            mineStatusView.setPadding(0, dp(8), 0, dp(4));
+            mineCard.addView(mineStatusView);
+            mineCard.addView(text("Para entrar: no Minecraft, aba Servidores > Adicionar servidor, "
+                    + "com o endereco deste Dispositivo Android e a porta 19132. "
+                    + "Todo mundo precisa estar no mesmo Wi-Fi.", 15, MUTED, false));
+            mineToggleButton = button("Ligar servidor Mine", true);
+            mineToggleButton.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (MineServer.isRunning() || MineServer.starting) {
+                        MineServer.stop();
+                    } else {
+                        MineServer.start(MainActivity.this);
+                    }
+                    refreshMineUi();
+                }
+            });
+            mineCard.addView(mineToggleButton);
+            Button importWorld = button("Importar mundo (.mcworld)", false);
+            importWorld.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    intent.setType("*/*");
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    startActivityForResult(intent, 77);
+                }
+            });
+            mineCard.addView(importWorld);
+            mineCard.addView(text("Addons e plugins: coloque os arquivos nas pastas "
+                    + "resource_packs e plugins dentro da pasta do servidor, pelo NAS. "
+                    + "Na primeira vez que ligar, o app baixa o motor do servidor "
+                    + "(PocketMine-MP) da internet.", 14, MUTED, false));
+            mineRoot.addView(mineCard);
+
+            LinearLayout logCard = card();
+            logCard.addView(text("Console", 20, DARK, true));
+            mineLogView = text("", 13, MUTED, false);
+            mineLogView.setPadding(0, dp(8), 0, 0);
+            logCard.addView(mineLogView);
+            mineRoot.addView(logCard);
+            mineRoot.addView(text("Dicas: deixe o Dispositivo Android na tomada e no Wi-Fi. "
+                    + "Desative a otimizacao de bateria para o app.\n\nBy @thianmatos", 15, MUTED, false));
+            mineScroll.addView(mineRoot);
+        }
+
         final FrameLayout frame = new FrameLayout(this);
         frame.addView(scroll);
         frame.addView(storageScroll);
         frame.addView(backupScroll);
         frame.addView(tabBar, tabBarParams);
+        if (mineMode) {
+            tabBar.setVisibility(View.GONE);
+            frame.addView(mineScroll, new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        }
         frame.addView(splash, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         setContentView(frame);
@@ -669,12 +764,40 @@ public class MainActivity extends Activity {
         return button;
     }
 
+
+    private void refreshMineUi() {
+        if (mineStatusView == null) return;
+        boolean running = MineServer.isRunning();
+        mineStatusView.setText(MineServer.starting ? "Ligando..."
+                : running ? "Ligado - porta 19132" : "Desligado");
+        mineToggleButton.setText(running || MineServer.starting
+                ? "Desligar servidor Mine" : "Ligar servidor Mine");
+        String log = MineServer.log();
+        if (!log.contentEquals(mineLogView.getText())) mineLogView.setText(log);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == 77 && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            try {
+                java.io.InputStream input = getContentResolver().openInputStream(data.getData());
+                String name = "importado-" + System.currentTimeMillis() % 100000;
+                MineServer.importWorld(this, input, name);
+                Toast.makeText(this, "Importando mundo...", Toast.LENGTH_SHORT).show();
+            } catch (Exception e) {
+                Toast.makeText(this, "Erro: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
     private void showSettings() {
         final String[] options = {
                 ServerService.translate(this, "Idioma") + "  🇧🇷 🇺🇸 🇪🇸",
                 ServerService.translate(this, "Criar senha de acesso"),
                 ServerService.translate(this, "Verificar atualizações"),
-                ServerService.translate(this, darkMode ? "Modo claro" : "Modo escuro")
+                ServerService.translate(this, darkMode ? "Modo claro" : "Modo escuro"),
+                mineMode ? "NAS?" : "Mine?"
         };
         new AlertDialog.Builder(this)
                 .setTitle(ServerService.translate(this, "Configurações"))
@@ -686,6 +809,10 @@ public class MainActivity extends Activity {
                         } else if (which == 3) {
                             getSharedPreferences("nas", MODE_PRIVATE).edit()
                                     .putBoolean("tema_escuro", !darkMode).apply();
+                            recreate();
+                        } else if (which == 4) {
+                            getSharedPreferences("nas", MODE_PRIVATE).edit()
+                                    .putBoolean("modo_mine", !mineMode).apply();
                             recreate();
                         } else if (which == 2) {
                             checkForUpdates(true);
