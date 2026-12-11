@@ -184,61 +184,190 @@ public class CamRecorder {
 
     // Varre a sub-rede procurando a camera (porta ONVIF 5000) e confirma
     // a identidade pelo numero de serie ONVIF salvo do canal.
+    //
+    // CORRECAO v1.5 / v6.84 — por que so a 192.168.10.30 era testada,
+    // e por que o MAC/serial nao pode ser o juiz: a v1.3, sem serial
+    // registrado, adotava a PRIMEIRA camera que respondia e registrava
+    // A IDENTIDADE DELA como sendo a do canal. Com varias Yoosee
+    // trocando de IP, o serial guardado podia ser de outra camera — e
+    // dai todo check de identidade rejeitava a camera 1 de verdade, e
+    // o record() ainda se recusava a gravar dela. Agora a senha fixada
+    // (unica por camera) e a UNICA identidade que decide; MAC/serial
+    // e so diagnostico no console e o registro e atualizado, nunca
+    // usado como bloqueio.
+    // a versao anterior testava as cameras em sequencia e DESCARTAVA EM
+    // SILENCIO (continue, sem nenhuma linha no console) toda camera cuja
+    // identidade viesse vazia E cuja senha fosse recusada. Mas
+    // cameraIdentity() e onvifAuthOk() usam a senha SALVA NO CANAL: para
+    // qualquer camera que nao seja a deste canal, a senha esta errada e a
+    // identidade volta vazia — entao so a camera que ja aceitava a senha
+    // aparecia no console e as demais pareciam nem existir. Alem disso a
+    // varredura sequencial (254 x 250 ms + ate ~36 s de chamadas ONVIF por
+    // camera) demorava minutos. Agora a varredura e paralela, registra
+    // TODA camera que responde na porta 5000 (inclusive as que recusam a
+    // senha) e usa o DESCRIBE RTSP como segunda opiniao para a senha.
+    private static class ScanHit {
+        String ip; String identity; boolean authOnvif; boolean authRtsp;
+        ScanHit(String ip) { this.ip = ip; this.identity = ""; }
+        boolean authOk() { return authOnvif || authRtsp; }
+    }
+
+    private static String subnetPrefix(Context ctx, String knownIp) {
+        try {
+            String local = ServerService.localAddress();
+            if (local != null && local.lastIndexOf('.') > 0)
+                return local.substring(0, local.lastIndexOf('.') + 1);
+        } catch (Exception ignored) {
+        }
+        return knownIp.substring(0, knownIp.lastIndexOf('.') + 1);
+    }
+
+    // Segunda opiniao para a senha: DESCRIBE RTSP com Digest. Se a camera
+    // responde 200 com a senha fixada, a senha e aceita — mesmo que o
+    // ONVIF tenha falhado (algumas Yoosee negam o ONVIF com senha errada
+    // de um jeito que nem a identidade volta).
+    static boolean rtspAuthOk(String ip, String user, String pass) {
+        Rtsp rtsp = null;
+        try {
+            rtsp = openRtsp(ip, 554);
+            String resp = describeOnce(rtsp, "rtsp://" + ip + ":554/onvif1", user, pass);
+            return resp != null && resp.contains("200");
+        } catch (Exception e) {
+            return false;
+        } finally {
+            if (rtsp != null) try { rtsp.socket.close(); } catch (Exception ignored) {}
+        }
+    }
+
     private static String findCameraIp(Context ctx, Session session, int channel, String knownIp,
                                        String user, String pass) {
         try {
             String serial = ctx.getSharedPreferences("nas", Context.MODE_PRIVATE)
                     .getString("cam_ch" + channel + "_serial", "");
             boolean pin = pinPasswordOn(ctx, channel);
-            if (pin) log(session, "Senha fixada: procurando a camera pela senha (o IP pode ter mudado)...");
-            String prefix = knownIp.substring(0, knownIp.lastIndexOf('.') + 1);
+            String prefix = subnetPrefix(ctx, knownIp);
+            if (pin) log(session, "Senha fixada: varrendo " + prefix + "1-254 atras da camera, testando a senha IP por IP...");
+            else log(session, "Varrendo " + prefix + "1-254 atras da camera...");
+
+            // Fase 1: sonda TCP paralela na porta ONVIF 5000 (32 fios).
+            final java.util.List<String> responding = java.util.Collections.synchronizedList(
+                    new java.util.ArrayList<String>());
+            java.util.concurrent.ExecutorService pool =
+                    java.util.concurrent.Executors.newFixedThreadPool(32);
+            final java.util.concurrent.CountDownLatch latch =
+                    new java.util.concurrent.CountDownLatch(254);
+            for (int i = 1; i < 255; i++) {
+                final String candidate = prefix + i;
+                pool.execute(new Runnable() {
+                    @Override public void run() {
+                        Socket probe = new Socket();
+                        try {
+                            probe.connect(new java.net.InetSocketAddress(candidate, 5000), 250);
+                            responding.add(candidate);
+                        } catch (Exception ignored) {
+                        } finally {
+                            try { probe.close(); } catch (Exception ignored) {}
+                            latch.countDown();
+                        }
+                    }
+                });
+            }
+            pool.shutdown();
+            while (!latch.await(500, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                if (session.stopFlag) { pool.shutdownNow(); return null; }
+            }
+            if (session.stopFlag) return null;
+            if (responding.isEmpty()) {
+                log(session, "Varredura concluida: nenhuma camera respondeu na porta 5000 em "
+                        + prefix + "1-254. Confira se as cameras estao ligadas e no mesmo Wi-Fi.");
+                session.status = "nenhuma camera na rede";
+                return null;
+            }
+            java.util.Collections.sort(responding, new java.util.Comparator<String>() {
+                @Override public int compare(String a, String b) {
+                    int la = Integer.parseInt(a.substring(a.lastIndexOf('.') + 1));
+                    int lb = Integer.parseInt(b.substring(b.lastIndexOf('.') + 1));
+                    return la - lb;
+                }
+            });
+            StringBuilder foundList = new StringBuilder();
+            for (int i = 0; i < responding.size(); i++) {
+                if (i > 0) foundList.append(" ");
+                foundList.append(responding.get(i));
+            }
+            log(session, "Varredura: " + responding.size() + " camera(s) respondendo na porta 5000: "
+                    + foundList.toString());
+
+            // Fase 2: testa identidade + senha em cada camera que respondeu (8 fios).
+            final java.util.List<ScanHit> hits = java.util.Collections.synchronizedList(
+                    new java.util.ArrayList<ScanHit>());
+            java.util.concurrent.ExecutorService pool2 =
+                    java.util.concurrent.Executors.newFixedThreadPool(8);
+            final java.util.concurrent.CountDownLatch latch2 =
+                    new java.util.concurrent.CountDownLatch(responding.size());
+            for (int k = 0; k < responding.size(); k++) {
+                final String candidate = responding.get(k);
+                pool2.execute(new Runnable() {
+                    @Override public void run() {
+                        ScanHit hit = new ScanHit(candidate);
+                        try {
+                            hit.identity = cameraIdentity(candidate, user, pass);
+                            if (pin) {
+                                hit.authOnvif = onvifAuthOk(candidate, user, pass);
+                                if (!hit.authOnvif) hit.authRtsp = rtspAuthOk(candidate, user, pass);
+                            }
+                        } catch (Exception ignored) {
+                        } finally {
+                            hits.add(hit);
+                            latch2.countDown();
+                        }
+                    }
+                });
+            }
+            pool2.shutdown();
+            while (!latch2.await(500, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                if (session.stopFlag) { pool2.shutdownNow(); return null; }
+            }
+            if (session.stopFlag) return null;
+            java.util.Collections.sort(hits, new java.util.Comparator<ScanHit>() {
+                @Override public int compare(ScanHit a, ScanHit b) {
+                    int la = Integer.parseInt(a.ip.substring(a.ip.lastIndexOf('.') + 1));
+                    int lb = Integer.parseInt(b.ip.substring(b.ip.lastIndexOf('.') + 1));
+                    return la - lb;
+                }
+            });
+
+            // Decisao sobre os resultados coletados (mesma regra da v1.3/v1.4,
+            // mas agora TODA camera que respondeu aparece no console).
             java.util.List<String> otherCams = new java.util.ArrayList<>();
             java.util.List<String> otherIds = new java.util.ArrayList<>();
             java.util.List<String> pinAccepted = new java.util.ArrayList<>();
             java.util.List<String> pinAcceptedIds = new java.util.ArrayList<>();
-            for (int i = 1; i < 255; i++) {
-                if (session.stopFlag) return null;
-                String candidate = prefix + i;
-                Socket probe = new Socket();
-                try {
-                    probe.connect(new java.net.InetSocketAddress(candidate, 5000), 250);
-                } catch (Exception e) {
-                    continue;
-                } finally {
-                    try { probe.close(); } catch (Exception ignored) {}
-                }
-                String foundSerial = cameraIdentity(candidate, user, pass);
-                boolean authOk = pin && onvifAuthOk(candidate, user, pass);
-                if (foundSerial.isEmpty() && !authOk) continue;
-                log(session, "Camera respondendo ONVIF em " + candidate
+            String serialMatch = null;
+            int acceptedCount = 0;
+            for (int h = 0; h < hits.size(); h++) {
+                ScanHit hit = hits.get(h);
+                String candidate = hit.ip;
+                String foundSerial = hit.identity;
+                boolean authOk = hit.authOk();
+                if (authOk) acceptedCount++;
+                log(session, "Camera em " + candidate
                         + (foundSerial.isEmpty() ? " (sem identidade)" : " (identidade: " + foundSerial + ")")
-                        + (pin ? " - senha fixada " + (authOk ? "ACEITA" : "recusada") : ""));
-                boolean claimedByOther = false;
-                for (int other = 0; other < MAX_CHANNELS; other++) {
-                    if (other == channel) continue;
-                    String otherSerial = ctx.getSharedPreferences("nas", Context.MODE_PRIVATE)
-                            .getString("cam_ch" + other + "_serial", "");
-                    if (!foundSerial.isEmpty() && identityMatches(otherSerial, foundSerial)) {
-                        claimedByOther = true;
-                        break;
-                    }
-                }
-                if (claimedByOther) {
-                    log(session, "Camera em " + candidate + " pertence a outro canal, ignorando.");
-                    continue;
-                }
+                        + (pin ? " - senha fixada " + (authOk
+                                ? "ACEITA" + (hit.authRtsp && !hit.authOnvif ? " (via RTSP)" : " (via ONVIF)")
+                                : "recusada (ONVIF e RTSP)") : ""));
+                // Sem bloqueio por MAC/serial: os seriais registrados na v1.3
+                // podem pertencer a outra camera (a v1.3 registrava a
+                // primeira camera que respondia). Com a senha fixada, so a
+                // senha decide; o MAC/serial e so diagnostico no console.
                 if (pin) {
                     // Senha fixada: cada camera tem sua propria senha, entao
                     // a senha aceita JA identifica a camera. Coleta todas
-                    // as que aceitam; a decisao (desempate por serial, se
-                    // houver mais de uma) acontece depois da varredura.
+                    // as que aceitam; a decisao acontece depois da varredura.
+                    // (O serial registrado nao desempata: pode estar errado.)
                     if (authOk) {
                         pinAccepted.add(candidate);
                         pinAcceptedIds.add(foundSerial);
-                    } else if (!foundSerial.isEmpty() && serial != null && !serial.isEmpty()
-                            && identityMatches(serial, foundSerial)) {
-                        log(session, "Camera em " + candidate + " e a deste canal, "
-                                + "mas a senha fixada foi recusada. Confira a senha.");
                     } else if (!foundSerial.isEmpty()) {
                         otherCams.add(candidate);
                         otherIds.add(foundSerial);
@@ -246,27 +375,26 @@ public class CamRecorder {
                     continue;
                 }
                 if (serial != null && !serial.isEmpty()) {
-                    if (identityMatches(serial, foundSerial)) return candidate;
-                    otherCams.add(candidate);
-                    otherIds.add(foundSerial);
+                    if (identityMatches(serial, foundSerial)) serialMatch = candidate;
+                    else { otherCams.add(candidate); otherIds.add(foundSerial); }
                 } else {
                     otherCams.add(candidate);
                     otherIds.add(foundSerial);
                 }
             }
+            log(session, "Varredura concluida: " + responding.size() + " camera(s) respondendo, "
+                    + acceptedCount + " aceitou(aram) a senha fixada.");
             if (pin) {
                 if (pinAccepted.size() == 1) {
                     String id = pinAcceptedIds.get(0);
-                    // A senha identifica a camera; o serial registrado e
-                    // so uma rede de seguranca: se divergir, avisa e
-                    // atualiza o registro (nao bloqueia a adocao).
-                    if (serial != null && !serial.isEmpty() && id != null && !id.isEmpty()
-                            && !identityMatches(serial, id))
-                        log(session, "Aviso: senha fixada aceita em " + pinAccepted.get(0)
-                                + ", mas a identidade (" + id + ") difere da registrada ("
-                                + serial + "). Como a senha identifica a camera, "
-                                + "o registro de identidade foi atualizado.");
+                    // A senha identifica a camera; o serial registrado NAO
+                    // e usado para decidir (pode estar errado desde a v1.3).
+                    // So registra/atualiza a identidade como diagnostico.
                     if (id != null && !id.isEmpty()) {
+                        if (serial != null && !serial.isEmpty() && !identityMatches(serial, id))
+                            log(session, "Aviso: identidade da camera em " + pinAccepted.get(0)
+                                    + " (" + id + ") difere da registrada (" + serial
+                                    + "); registro atualizado. A senha fixada e que decide.");
                         ctx.getSharedPreferences("nas", Context.MODE_PRIVATE).edit()
                                 .putString("cam_ch" + channel + "_serial", id).apply();
                         log(session, "Identidade da camera registrada para este canal: " + id);
@@ -279,18 +407,8 @@ public class CamRecorder {
                     StringBuilder sb = new StringBuilder();
                     for (int i = 0; i < pinAccepted.size(); i++)
                         sb.append(pinAccepted.get(i)).append(" (").append(pinAcceptedIds.get(i)).append(") ");
-                    // Mais de uma aceitou a mesma senha: o serial registrado
-                    // desempata; sem ele, nenhuma e adotada.
-                    if (serial != null && !serial.isEmpty()) {
-                        for (int i = 0; i < pinAccepted.size(); i++) {
-                            if (identityMatches(serial, pinAcceptedIds.get(i))) {
-                                log(session, "Varias cameras aceitam a senha fixada ("
-                                        + sb.toString().trim() + "), mas a identidade registrada "
-                                        + "aponta para " + pinAccepted.get(i) + " - adotada.");
-                                return pinAccepted.get(i);
-                            }
-                        }
-                    }
+                    // Mais de uma aceitou a mesma senha: nenhuma e adotada
+                    // (o serial registrado nao e confiavel para desempatar).
                     log(session, "Varias cameras aceitam a mesma senha fixada: "
                             + sb.toString().trim()
                             + " - nenhuma foi adotada. Troque a senha de uma delas no app Yoosee "
@@ -298,10 +416,12 @@ public class CamRecorder {
                     session.status = "varias cameras com a mesma senha";
                     return null;
                 }
-                log(session, "Nenhuma camera na rede aceitou a senha fixada. Confira a senha do canal.");
+                log(session, "Nenhuma camera na rede aceitou a senha fixada. Confira a senha do canal "
+                        + "(se voce trocou a senha da camera no app Yoosee, atualize a senha do canal tambem).");
                 session.status = "senha fixada nao aceita por nenhuma camera";
                 return null;
             }
+            if (serialMatch != null) return serialMatch;
             if (serial == null || serial.isEmpty()) {
                 if (otherCams.size() == 1) {
                     // So ha uma camera na rede e este canal ainda nao tem
@@ -594,20 +714,20 @@ public class CamRecorder {
         } catch (Exception e) {
             log(session, "ONVIF nao respondeu (" + e.getMessage() + "), usando endereco padrao.");
         }
-        // Identidade da camera neste IP: se o canal ja tem uma camera
-        // registrada e a identidade nao bate, este IP nao e a camera 1
-        // (outra camera Yoosee, mesmo senha) - nao grava dela.
+        // Identidade da camera neste IP: so diagnostico. A senha fixada e
+        // que decide qual camera e a deste canal; o MAC/serial registrado
+        // NUNCA bloqueia a gravacao (a v1.3 podia ter registrado a
+        // identidade da camera errada). Se divergir, so avisa e atualiza.
         String foundSerial = "";
         try { foundSerial = cameraIdentity(ip, user, pass); } catch (Exception ignored) {}
         if (!foundSerial.isEmpty()) {
             String saved = ctx.getSharedPreferences("nas", Context.MODE_PRIVATE)
                     .getString("cam_ch" + session.channel + "_serial", "");
             log(session, "Identidade da camera em " + ip + ": " + foundSerial);
-            if (saved != null && !saved.isEmpty() && !identityMatches(saved, foundSerial)) {
-                throw new Exception("IP " + ip + " nao e a camera deste canal (identidade "
-                        + foundSerial + " diferente da registrada " + saved + ")");
-            }
-            if (saved == null || saved.isEmpty()) {
+            if (saved == null || saved.isEmpty() || !identityMatches(saved, foundSerial)) {
+                if (saved != null && !saved.isEmpty())
+                    log(session, "Aviso: identidade difere da registrada (" + saved
+                            + "); registro atualizado. A senha fixada e que decide.");
                 ctx.getSharedPreferences("nas", Context.MODE_PRIVATE).edit()
                         .putString("cam_ch" + session.channel + "_serial", foundSerial).apply();
                 log(session, "Identidade da camera registrada para este canal: " + foundSerial);
