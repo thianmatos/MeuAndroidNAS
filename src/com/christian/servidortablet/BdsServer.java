@@ -189,6 +189,22 @@ public class BdsServer {
         }).start();
     }
 
+    /** Apaga tudo do servidor oficial (bibliotecas, servidor e mundo) para liberar espaco. */
+    public static void cleanup(Context ctx) {
+        if (process != null || starting) stop();
+        deleteRec(dir(ctx));
+        MineServer.logLine("Dados do servidor oficial apagados.");
+    }
+
+    private static void deleteRec(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) {
+            File[] kids = f.listFiles();
+            if (kids != null) for (File k : kids) deleteRec(k);
+        }
+        f.delete();
+    }
+
     public static void stop() {
         if (process != null) {
             try {
