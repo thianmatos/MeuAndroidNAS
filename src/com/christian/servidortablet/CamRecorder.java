@@ -83,12 +83,20 @@ public class CamRecorder {
                 String currentIp = ip;
                 int failCount = 0;
                 while (!session.stopFlag) {
-                    try {
-                        record(session, ctx, name, currentIp, user, pass, stream, baseDir);
-                        failCount = 0;
-                    } catch (Exception e) {
-                        log(session, "Conexao caiu: " + e.getMessage());
-                        failCount++;
+                    if (currentIp == null || currentIp.trim().isEmpty()) {
+                        // BUG (foto 11/12/2026 12:06): o canal comecava
+                        // com o IP vazio e o record() tentava http://:5000
+                        // e rtsp://:554 ("Invalid host", "ip-localhost/:1").
+                        // Sem IP nao ha o que tentar: vai direto a varredura.
+                        log(session, "IP do canal vazio — indo direto para a varredura...");
+                    } else {
+                        try {
+                            record(session, ctx, name, currentIp, user, pass, stream, baseDir);
+                            failCount = 0;
+                        } catch (Exception e) {
+                            log(session, "Conexao caiu: " + e.getMessage());
+                            failCount++;
+                        }
                     }
                     session.running = false;
                     session.currentFile = "";
@@ -155,7 +163,8 @@ public class CamRecorder {
 
     // "Fixar senha": o canal fica vinculado a senha da camera, nao ao IP.
     // Quando o IP muda, varre a rede, testa a senha fixada em cada camera
-    // ONVIF e adota o IP da camera que aceita a senha. Cada camera tem
+    // (DESCRIBE RTSP com Digest) e adota o IP da camera que aceita a
+    // senha. Cada camera tem
     // sua propria senha, entao a senha aceita JA identifica a camera; a
     // identidade (MAC/serial) registrada e so uma rede de seguranca (e o
     // desempate, caso mais de uma camera aceite a mesma senha).
@@ -164,11 +173,17 @@ public class CamRecorder {
                 .getBoolean("cam_ch" + channel + "_pin_password", false);
     }
 
-    // Prova se usuario/senha sao aceitos por esta camera: chama ONVIF
-    // GetDeviceInformation com o digest WS-Security. Resposta de sucesso
-    // traz o bloco GetDeviceInformationResponse; senha errada devolve
-    // Fault (NotAuthorized). Nao depende do serial (as vezes vem vazio).
-    static boolean onvifAuthOk(String ip, String user, String pass) {
+    // ATENCAO (v1.7 / v6.86): GetDeviceInformation NAO prova a senha
+    // nestas cameras. O firmware Yoosee/Gwelltimes (38.x) aceita TODAS
+    // as consultas ONVIF na porta 5000 sem validar o WS-Security:
+    // GetDeviceInformation, GetCapabilities, GetProfiles, GetStreamUri
+    // e GetNetworkInterfaces respondem para qualquer um, com senha
+    // certa, errada ou sem senha nenhuma. Prova nos logs do Christian:
+    // a 192.168.10.30 "aceitou" uma senha que pertence a 192.168.10.33.
+    // Por isso este metodo serve SO como sinal de "o ONVIF respondeu"
+    // (diagnostico). A prova de senha e o DESCRIBE RTSP com Digest
+    // (probeRtspAuth): so a senha certa devolve 200.
+    static boolean onvifInfoOk(String ip, String user, String pass) {
         try {
             String info = onvifCall(ip, user, pass,
                     "<GetDeviceInformation xmlns=\"http://www.onvif.org/ver10/device/wsdl\"/>");
@@ -198,18 +213,34 @@ public class CamRecorder {
     // a versao anterior testava as cameras em sequencia e DESCARTAVA EM
     // SILENCIO (continue, sem nenhuma linha no console) toda camera cuja
     // identidade viesse vazia E cuja senha fosse recusada. Mas
-    // cameraIdentity() e onvifAuthOk() usam a senha SALVA NO CANAL: para
+    // cameraIdentity() e onvifInfoOk() usam a senha SALVA NO CANAL: para
     // qualquer camera que nao seja a deste canal, a senha esta errada e a
     // identidade volta vazia — entao so a camera que ja aceitava a senha
     // aparecia no console e as demais pareciam nem existir. Alem disso a
     // varredura sequencial (254 x 250 ms + ate ~36 s de chamadas ONVIF por
     // camera) demorava minutos. Agora a varredura e paralela, registra
     // TODA camera que responde na porta 5000 (inclusive as que recusam a
-    // senha) e usa o DESCRIBE RTSP como segunda opiniao para a senha.
+    // senha) e usa o DESCRIBE RTSP como prova da senha.
+    // CORRECAO v1.7 / v6.86 — a "senha aceita" da v1.5 era falsa: o
+    // probe usava GetDeviceInformation, e o firmware Yoosee/Gwelltimes
+    // responde ONVIF sem validar senha nenhuma (GetDeviceInformation,
+    // GetProfiles, GetStreamUri, GetNetworkInterfaces — tudo sem
+    // autenticacao). A .30 "aceitou" uma senha que pertence a .33. A
+    // UNICA prova de senha agora e o DESCRIBE RTSP com Digest (200 =
+    // senha certa; 401 apos o Digest = senha errada). O GetStreamUri
+    // continua sendo registrado, mas so como diagnostico.
     private static class ScanHit {
-        String ip; String identity; boolean authOnvif; boolean authRtsp;
-        ScanHit(String ip) { this.ip = ip; this.identity = ""; }
-        boolean authOk() { return authOnvif || authRtsp; }
+        String ip; String identity;
+        boolean infoOk; boolean streamOk; boolean rtspOk;
+        String streamNote; String rtspNote;
+        ScanHit(String ip) {
+            this.ip = ip; this.identity = "";
+            this.streamNote = ""; this.rtspNote = "";
+        }
+        // A UNICA prova de senha: DESCRIBE RTSP 200 com Digest.
+        // GetDeviceInformation e GetStreamUri respondem sem senha neste
+        // firmware Yoosee/Gwelltimes e nunca contam como prova.
+        boolean proofOk() { return rtspOk; }
     }
 
     private static String subnetPrefix(Context ctx, String knownIp) {
@@ -222,21 +253,103 @@ public class CamRecorder {
         return knownIp.substring(0, knownIp.lastIndexOf('.') + 1);
     }
 
-    // Segunda opiniao para a senha: DESCRIBE RTSP com Digest. Se a camera
-    // responde 200 com a senha fixada, a senha e aceita — mesmo que o
-    // ONVIF tenha falhado (algumas Yoosee negam o ONVIF com senha errada
-    // de um jeito que nem a identidade volta).
-    static boolean rtspAuthOk(String ip, String user, String pass) {
-        Rtsp rtsp = null;
+    // Prova de senha via ONVIF GetStreamUri (GetProfiles + GetStreamUri).
+    // NESTE firmware NAO prova nada: o servico ONVIF responde sem
+    // validar senha, entao uma camera errada tambem "responde o endereco
+    // do stream". Registra-se o resultado so como diagnostico; a decisao
+    // usa apenas o RTSP (proofOk).
+    static void probeStreamAuth(ScanHit hit, String ip, String user, String pass) {
         try {
-            rtsp = openRtsp(ip, 554);
-            String resp = describeOnce(rtsp, "rtsp://" + ip + ":554/onvif1", user, pass);
-            return resp != null && resp.contains("200");
+            String uri = onvifStreamUri(ip, user, pass, false);
+            if (uri != null && uri.startsWith("rtsp://")) {
+                hit.streamOk = true;
+                hit.streamNote = "respondeu o endereco do stream (nao prova senha neste firmware)";
+            } else {
+                hit.streamNote = "resposta sem endereco de stream";
+            }
         } catch (Exception e) {
-            return false;
-        } finally {
-            if (rtsp != null) try { rtsp.socket.close(); } catch (Exception ignored) {}
+            String m = e.getMessage() == null ? "" : e.getMessage();
+            if (m.equals("sem perfis") || m.equals("sem Uri"))
+                hit.streamNote = "senha recusada no ONVIF (Fault/sem Uri)";
+            else
+                hit.streamNote = "erro no ONVIF (" + m + ")";
         }
+    }
+
+    // OPTIONS silencioso (sem log de sessao), igual ao optionsHandshake:
+    // alguns servidores RTSP devolvem 400 para um DESCRIBE que chega
+    // sem um OPTIONS antes na mesma conexao.
+    private static void rtspOptionsQuiet(Rtsp rtsp, String uri, String user, String pass) throws Exception {
+        String resp = rtsp.request("OPTIONS", uri, null);
+        if (resp.contains("401")) {
+            String realm = grab(resp, "realm=\"", "\"");
+            String nonce = grab(resp, "nonce=\"", "\"");
+            if (realm != null && nonce != null) {
+                String ha1 = md5(user + ":" + realm + ":" + pass);
+                String ha2 = md5("OPTIONS:" + uri);
+                String response = md5(ha1 + ":" + nonce + ":" + ha2);
+                rtsp.authHeader = "Digest username=\"" + user + "\", realm=\"" + realm
+                        + "\", nonce=\"" + nonce + "\", uri=\"" + uri
+                        + "\", response=\"" + response + "\"";
+            } else {
+                rtsp.authHeader = "Basic " + Base64.encodeToString(
+                        (user + ":" + pass).getBytes("UTF-8"), Base64.NO_WRAP);
+            }
+            resp = rtsp.request("OPTIONS", uri, null);
+        }
+        rtsp.authHeader = "";
+        rtsp.session = "";
+    }
+
+    // A PROVA de senha: DESCRIBE RTSP com Digest (OPTIONS antes, como
+    // no describeWithFallbacks). So a senha certa devolve 200: 401 apos
+    // o Digest = senha recusada; 400 = pedido recusado pelo servidor.
+    // Tenta as formas mais provaveis, cada uma numa conexao nova.
+    static void probeRtspAuth(Context ctx, int channel, ScanHit hit, String ip, String user, String pass) {
+        String[] uris = new String[]{
+            "rtsp://" + ip + ":554/onvif1",
+            "rtsp:/" + ip + "/onvif1",
+            "rtsp://" + ip + ":554/onvif2",
+        };
+        // Mesmos estilos do record(): Basic preventivo e sem Accept sao
+        // tentados aqui tambem — sem eles o probe nao provaria a senha
+        // nesta camera (o DESCRIBE padrao devolve 400 mesmo com a senha
+        // certa). O estilo vencedor fica guardado para o record().
+        java.util.List<Integer> styles = describeStyleOrder(ctx, channel);
+        String lastNote = "sem resposta";
+        for (int i = 0; i < uris.length; i++) {
+            for (int si = 0; si < styles.size(); si++) {
+                int style = styles.get(si);
+                Rtsp rtsp = null;
+                try {
+                    rtsp = openRtsp(ip, 554);
+                    try { rtspOptionsQuiet(rtsp, uris[0], user, pass); } catch (Exception ignored) {}
+                    String resp = describeWithStyle(rtsp, uris[i], user, pass, style);
+                    if (resp != null && resp.contains("200")) {
+                        hit.rtspOk = true;
+                        hit.rtspNote = "DESCRIBE 200 (senha ACEITA, estilo: " + describeStyleLabel(style) + ")";
+                        if (ctx != null) ctx.getSharedPreferences("nas", Context.MODE_PRIVATE).edit()
+                                .putInt("cam_ch" + channel + "_describe_style", style).apply();
+                        return;
+                    }
+                    if (resp == null) lastNote = "sem resposta";
+                    else if (resp.contains("401")) lastNote = "senha recusada (401)";
+                    else if (resp.contains("400")) lastNote = "pedido recusado (400)";
+                    else {
+                        String s = sanitizeResp(resp);
+                        lastNote = "recusado: " + (s.length() > 120 ? s.substring(0, 120) : s);
+                    }
+                    lastNote += " [" + describeStyleLabel(style) + "]";
+                } catch (Exception e) {
+                    String m = e.getMessage() == null ? "" : e.getMessage();
+                    lastNote = "erro (" + (m.length() > 120 ? m.substring(0, 120) : m) + ")"
+                            + " [" + describeStyleLabel(style) + "]";
+                } finally {
+                    if (rtsp != null) try { rtsp.socket.close(); } catch (Exception ignored) {}
+                }
+            }
+        }
+        hit.rtspNote = lastNote;
     }
 
     private static String findCameraIp(Context ctx, Session session, int channel, String knownIp,
@@ -313,8 +426,9 @@ public class CamRecorder {
                         try {
                             hit.identity = cameraIdentity(candidate, user, pass);
                             if (pin) {
-                                hit.authOnvif = onvifAuthOk(candidate, user, pass);
-                                if (!hit.authOnvif) hit.authRtsp = rtspAuthOk(candidate, user, pass);
+                                hit.infoOk = onvifInfoOk(candidate, user, pass);
+                                probeStreamAuth(hit, candidate, user, pass);
+                                probeRtspAuth(ctx, channel, hit, candidate, user, pass);
                             }
                         } catch (Exception ignored) {
                         } finally {
@@ -349,13 +463,19 @@ public class CamRecorder {
                 ScanHit hit = hits.get(h);
                 String candidate = hit.ip;
                 String foundSerial = hit.identity;
-                boolean authOk = hit.authOk();
-                if (authOk) acceptedCount++;
-                log(session, "Camera em " + candidate
-                        + (foundSerial.isEmpty() ? " (sem identidade)" : " (identidade: " + foundSerial + ")")
-                        + (pin ? " - senha fixada " + (authOk
-                                ? "ACEITA" + (hit.authRtsp && !hit.authOnvif ? " (via RTSP)" : " (via ONVIF)")
-                                : "recusada (ONVIF e RTSP)") : ""));
+                boolean proofOk = hit.proofOk();
+                if (proofOk) acceptedCount++;
+                if (pin) {
+                    log(session, "Camera em " + candidate
+                            + (foundSerial.isEmpty() ? " (sem identidade)" : " (identidade: " + foundSerial + ")")
+                            + " - ONVIF info: " + (hit.infoOk ? "respondeu (nao prova senha)" : "sem resposta")
+                            + " / GetStreamUri: " + hit.streamNote
+                            + " / RTSP DESCRIBE: " + hit.rtspNote
+                            + " => senha fixada " + (proofOk ? "ACEITA (prova: RTSP 200)" : "RECUSADA"));
+                } else {
+                    log(session, "Camera em " + candidate
+                            + (foundSerial.isEmpty() ? " (sem identidade)" : " (identidade: " + foundSerial + ")"));
+                }
                 // Sem bloqueio por MAC/serial: os seriais registrados na v1.3
                 // podem pertencer a outra camera (a v1.3 registrava a
                 // primeira camera que respondia). Com a senha fixada, so a
@@ -365,7 +485,7 @@ public class CamRecorder {
                     // a senha aceita JA identifica a camera. Coleta todas
                     // as que aceitam; a decisao acontece depois da varredura.
                     // (O serial registrado nao desempata: pode estar errado.)
-                    if (authOk) {
+                    if (proofOk) {
                         pinAccepted.add(candidate);
                         pinAcceptedIds.add(foundSerial);
                     } else if (!foundSerial.isEmpty()) {
@@ -383,7 +503,26 @@ public class CamRecorder {
                 }
             }
             log(session, "Varredura concluida: " + responding.size() + " camera(s) respondendo, "
-                    + acceptedCount + " aceitou(aram) a senha fixada.");
+                    + acceptedCount + " provou(aram) a senha fixada (DESCRIBE RTSP 200).");
+            // Diagnostico do IP guardado do canal (a .33 no caso do
+            // Christian): na v1.5 a varredura so achou a .30 respondendo
+            // na porta 5000 — e preciso dizer se a .33 ao menos respondeu.
+            if (pin && knownIp != null && !knownIp.isEmpty()) {
+                if (!responding.contains(knownIp)) {
+                    log(session, "O IP guardado do canal (" + knownIp + ") NAO respondeu na porta 5000 — "
+                            + "camera desligada, fora do Wi-Fi ou com o ONVIF fechado? "
+                            + "A varredura so encontrou respondendo: " + foundList.toString() + ".");
+                } else {
+                    ScanHit knownHit = null;
+                    for (int h = 0; h < hits.size(); h++)
+                        if (hits.get(h).ip.equals(knownIp)) knownHit = hits.get(h);
+                    if (knownHit != null && !knownHit.proofOk())
+                        log(session, "O IP guardado do canal (" + knownIp + ") respondeu na porta 5000, "
+                                + "mas a senha fixada NAO foi aceita por ele (RTSP DESCRIBE: "
+                                + knownHit.rtspNote + "). Ou a senha do canal nao e a senha dessa camera, "
+                                + "ou o " + knownIp + " e outra camera.");
+                }
+            }
             if (pin) {
                 if (pinAccepted.size() == 1) {
                     String id = pinAcceptedIds.get(0);
@@ -409,15 +548,17 @@ public class CamRecorder {
                         sb.append(pinAccepted.get(i)).append(" (").append(pinAcceptedIds.get(i)).append(") ");
                     // Mais de uma aceitou a mesma senha: nenhuma e adotada
                     // (o serial registrado nao e confiavel para desempatar).
-                    log(session, "Varias cameras aceitam a mesma senha fixada: "
+                    log(session, "Varias cameras provaram a mesma senha fixada (DESCRIBE 200): "
                             + sb.toString().trim()
                             + " - nenhuma foi adotada. Troque a senha de uma delas no app Yoosee "
                             + "para cada camera ter a sua.");
                     session.status = "varias cameras com a mesma senha";
                     return null;
                 }
-                log(session, "Nenhuma camera na rede aceitou a senha fixada. Confira a senha do canal "
-                        + "(se voce trocou a senha da camera no app Yoosee, atualize a senha do canal tambem).");
+                log(session, "Nenhuma camera na rede PROVOU a senha fixada (nenhum DESCRIBE RTSP 200). "
+                        + "Confira a senha do canal (se voce trocou a senha da camera no app Yoosee, "
+                        + "atualize a senha do canal tambem). O ONVIF responder nao prova nada: "
+                        + "neste firmware a camera entrega as informacoes sem pedir senha.");
                 session.status = "senha fixada nao aceita por nenhuma camera";
                 return null;
             }
@@ -660,8 +801,49 @@ public class CamRecorder {
         out.add(new Variant(kind, uri, label));
     }
 
-    private static String describeOnce(Rtsp rtsp, String uri, String user, String pass) throws Exception {
-        String resp = rtsp.request("DESCRIBE", uri, "Accept: application/sdp\r\n");
+    // Estilos de DESCRIBE (foto do console 11/12/2026 12:06): o OPTIONS
+    // na mesma URI/conexao devolve 200, mas TODO DESCRIBE devolve 400 —
+    // entao a forma da URI NAO era a causa. O que muda entre o OPTIONS
+    // (200) e o DESCRIBE (400): o DESCRIBE vai sem Authorization e COM
+    // o cabecalho "Accept: application/sdp". Hipoteses: (a) este servidor
+    // exige autenticacao no DESCRIBE mas devolve 400 em vez de 401 quando
+    // ela falta — nosso codigo so autenticava apos um 401, entao nunca
+    // mandava a senha; (b) o cabecalho Accept e rejeitado por ele. Por
+    // isso o DESCRIBE agora tenta, para cada forma de URI: sem auth +
+    // com Accept (0), Basic preventivo + com Accept (1), sem auth + sem
+    // Accept (2), Basic preventivo + sem Accept (3). O estilo que
+    // funcionar fica guardado por canal (cam_ch<i>_describe_style) e e
+    // tentado primeiro da proxima vez.
+    static final int DSTYLE_PLAIN = 0;
+    static final int DSTYLE_BASIC = 1;
+    static final int DSTYLE_NO_ACCEPT = 2;
+    static final int DSTYLE_BASIC_NO_ACCEPT = 3;
+
+    static String describeStyleLabel(int style) {
+        switch (style) {
+            case DSTYLE_BASIC: return "Basic preventivo";
+            case DSTYLE_NO_ACCEPT: return "sem Accept";
+            case DSTYLE_BASIC_NO_ACCEPT: return "Basic preventivo sem Accept";
+            default: return "padrao";
+        }
+    }
+
+    static java.util.List<Integer> describeStyleOrder(Context ctx, int channel) {
+        int pref = ctx == null ? -1 : ctx.getSharedPreferences("nas", Context.MODE_PRIVATE)
+                .getInt("cam_ch" + channel + "_describe_style", -1);
+        java.util.List<Integer> order = new java.util.ArrayList<>();
+        if (pref >= 0 && pref <= 3) order.add(pref);
+        int[] all = new int[]{DSTYLE_PLAIN, DSTYLE_BASIC, DSTYLE_NO_ACCEPT, DSTYLE_BASIC_NO_ACCEPT};
+        for (int i = 0; i < all.length; i++) if (!order.contains(all[i])) order.add(all[i]);
+        return order;
+    }
+
+    private static String describeWithStyle(Rtsp rtsp, String uri, String user, String pass, int style) throws Exception {
+        boolean basic = style == DSTYLE_BASIC || style == DSTYLE_BASIC_NO_ACCEPT;
+        boolean accept = style == DSTYLE_PLAIN || style == DSTYLE_BASIC;
+        rtsp.authHeader = basic ? "Basic " + Base64.encodeToString(
+                (user + ":" + pass).getBytes("UTF-8"), Base64.NO_WRAP) : "";
+        String resp = rtsp.request("DESCRIBE", uri, accept ? "Accept: application/sdp\r\n" : null);
         if (resp.contains("401")) {
             String realm = grab(resp, "realm=\"", "\"");
             String nonce = grab(resp, "nonce=\"", "\"");
@@ -676,9 +858,13 @@ public class CamRecorder {
                 rtsp.authHeader = "Basic " + Base64.encodeToString(
                         (user + ":" + pass).getBytes("UTF-8"), Base64.NO_WRAP);
             }
-            resp = rtsp.request("DESCRIBE", uri, "Accept: application/sdp\r\n");
+            resp = rtsp.request("DESCRIBE", uri, accept ? "Accept: application/sdp\r\n" : null);
         }
         return resp;
+    }
+
+    private static String describeOnce(Rtsp rtsp, String uri, String user, String pass) throws Exception {
+        return describeWithStyle(rtsp, uri, user, pass, DSTYLE_PLAIN);
     }
 
     // OPTIONS antes do primeiro DESCRIBE, como fazem BlueIris/VLC:
@@ -730,28 +916,35 @@ public class CamRecorder {
                 // Segue para o DESCRIBE mesmo sem OPTIONS.
             }
         }
+        // Mesma conexao do OPTIONS e reutilizada no DESCRIBE (o OPTIONS
+        // que acabou de dar 200 foi nela); so reabre se a conexao cair.
+        java.util.List<Integer> styles = describeStyleOrder(ctx, session.channel);
         for (Variant v : variants) {
-            try {
-                rtsp.authHeader = ""; // cada forma faz sua propria negociacao de auth
-                log(session, "Tentando DESCRIBE (" + v.label + "): DESCRIBE "
-                        + sanitizeUrl(v.uri) + " RTSP/1.0");
-                String resp = describeOnce(rtsp, v.uri, user, pass);
-                if (resp.contains("200")) {
-                    ctx.getSharedPreferences("nas", Context.MODE_PRIVATE).edit()
-                            .putInt("cam_ch" + session.channel + "_describe_kind", v.kind).apply();
-                    return new DescribeResult(rtsp, resp, v.uri, v.label);
-                }
-                lastResp = resp;
-                log(session, "DESCRIBE recusado (" + v.label + "): " + sanitizeResp(resp));
-            } catch (Exception e) {
-                lastResp = e.getMessage() == null ? "" : e.getMessage();
-                log(session, "DESCRIBE falhou (" + v.label + "): " + lastResp);
-                try { rtsp.socket.close(); } catch (Exception ignored) {}
-                rtsp = openRtsp(ip, port);
+            for (int si = 0; si < styles.size(); si++) {
+                int style = styles.get(si);
+                String vlabel = v.label + " + " + describeStyleLabel(style);
                 try {
-                    optionsHandshake(session, rtsp, optionsUri, user, pass);
-                } catch (Exception ignored) {
-                    // Segue para o DESCRIBE mesmo sem OPTIONS.
+                    log(session, "Tentando DESCRIBE (" + vlabel + "): DESCRIBE "
+                            + sanitizeUrl(v.uri) + " RTSP/1.0");
+                    String resp = describeWithStyle(rtsp, v.uri, user, pass, style);
+                    if (resp.contains("200")) {
+                        ctx.getSharedPreferences("nas", Context.MODE_PRIVATE).edit()
+                                .putInt("cam_ch" + session.channel + "_describe_kind", v.kind)
+                                .putInt("cam_ch" + session.channel + "_describe_style", style).apply();
+                        return new DescribeResult(rtsp, resp, v.uri, vlabel);
+                    }
+                    lastResp = resp;
+                    log(session, "DESCRIBE recusado (" + vlabel + "): " + sanitizeResp(resp));
+                } catch (Exception e) {
+                    lastResp = e.getMessage() == null ? "" : e.getMessage();
+                    log(session, "DESCRIBE falhou (" + vlabel + "): " + lastResp);
+                    try { rtsp.socket.close(); } catch (Exception ignored) {}
+                    rtsp = openRtsp(ip, port);
+                    try {
+                        optionsHandshake(session, rtsp, optionsUri, user, pass);
+                    } catch (Exception ignored) {
+                        // Segue para o DESCRIBE mesmo sem OPTIONS.
+                    }
                 }
             }
         }
@@ -820,6 +1013,8 @@ public class CamRecorder {
 
     private static void record(final Session session, Context ctx, String name, String ip, String user,
                                String pass, String stream, String baseDir) throws Exception {
+        if (ip == null || ip.trim().isEmpty())
+            throw new Exception("IP do canal vazio — configure o IP ou marque 'Fixar senha' para a varredura achar a camera.");
         String path = stream.startsWith("/") ? stream : "/" + stream;
         String url = "rtsp://" + ip + ":554" + path;
         // Igual ao IP Cam Viewer (Generic ONVIF): pergunta pra camera, na
@@ -865,6 +1060,12 @@ public class CamRecorder {
         // enviado antes do primeiro DESCRIBE, como fazem BlueIris/VLC.
         // Tenta cada forma uma vez, nesta ordem, e guarda a que
         // funcionou para tentar ela primeiro da proxima vez.
+        // Correcao 11/12/2026 12:06: o OPTIONS devolve 200 na mesma URI
+        // em que todo DESCRIBE devolve 400 — a forma da URI NAO era a
+        // causa. O DESCRIBE vai sem Authorization e com Accept, e este
+        // servidor parece exigir autenticacao no DESCRIBE sem desafiar
+        // com 401 (ou rejeita o Accept). Por isso cada forma de URI
+        // agora tenta tambem Basic preventivo e/ou sem Accept.
         int prefKind = ctx.getSharedPreferences("nas", Context.MODE_PRIVATE)
                 .getInt("cam_ch" + session.channel + "_describe_kind", -1);
         java.util.List<Variant> variants = buildDescribeVariants(url, ip, user, pass, prefKind);
