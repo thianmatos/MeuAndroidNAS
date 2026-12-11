@@ -36,6 +36,7 @@ public class CamRecorder {
         volatile boolean stopFlag = false;
         public volatile String currentFile = "";
         public volatile boolean liveOnly = false;
+        public volatile String status = "";
         public volatile boolean motionOnly = false;
         int channel = 0;
         boolean cfgHevc;
@@ -80,11 +81,14 @@ public class CamRecorder {
         new Thread(new Runnable() {
             @Override public void run() {
                 String currentIp = ip;
+                int failCount = 0;
                 while (!session.stopFlag) {
                     try {
                         record(session, ctx, name, currentIp, user, pass, stream, baseDir);
+                        failCount = 0;
                     } catch (Exception e) {
                         log(session, "Conexao caiu: " + e.getMessage());
+                        failCount++;
                     }
                     session.running = false;
                     session.currentFile = "";
@@ -98,14 +102,20 @@ public class CamRecorder {
                             ctx.getSharedPreferences("nas", Context.MODE_PRIVATE).edit()
                                     .putString("cam_ch" + channel + "_ip", found).apply();
                         }
+                        failCount = 0;
                     }
-                    for (int i = 0; i < 10 && !session.stopFlag; i++) {
+                    // Backoff: nao martela a camera a cada 13s para sempre.
+                    int waitSec = Math.min(60, 5 * (1 << Math.min(failCount, 3)));
+                    log(session, "Proxima tentativa em " + waitSec + "s...");
+                    session.status = "reconectando em " + waitSec + "s";
+                    for (int i = 0; i < waitSec * 2 && !session.stopFlag; i++) {
                         try { Thread.sleep(500); } catch (InterruptedException ignored) {}
                     }
                 }
                 session.running = false;
                 session.starting = false;
                 session.currentFile = "";
+                session.status = "";
                 log(session, "Gravacao parada pelo usuario.");
             }
         }).start();
@@ -143,6 +153,35 @@ public class CamRecorder {
         session.running = false;
     }
 
+    // "Fixar senha": o canal fica vinculado a senha da camera, nao ao IP.
+    // Quando o IP muda, varre a rede, testa a senha fixada em cada camera
+    // ONVIF e adota o IP da camera que aceita a senha. Cada camera tem
+    // sua propria senha, entao a senha aceita JA identifica a camera; a
+    // identidade (MAC/serial) registrada e so uma rede de seguranca (e o
+    // desempate, caso mais de uma camera aceite a mesma senha).
+    static boolean pinPasswordOn(Context ctx, int channel) {
+        return ctx.getSharedPreferences("nas", Context.MODE_PRIVATE)
+                .getBoolean("cam_ch" + channel + "_pin_password", false);
+    }
+
+    // Prova se usuario/senha sao aceitos por esta camera: chama ONVIF
+    // GetDeviceInformation com o digest WS-Security. Resposta de sucesso
+    // traz o bloco GetDeviceInformationResponse; senha errada devolve
+    // Fault (NotAuthorized). Nao depende do serial (as vezes vem vazio).
+    static boolean onvifAuthOk(String ip, String user, String pass) {
+        try {
+            String info = onvifCall(ip, user, pass,
+                    "<GetDeviceInformation xmlns=\"http://www.onvif.org/ver10/device/wsdl\"/>");
+            if (info == null || info.isEmpty()) return false;
+            if (info.contains("Fault") || info.contains("NotAuthorized")) return false;
+            return info.contains("GetDeviceInformationResponse")
+                    || info.contains("SerialNumber") || info.contains("HardwareId")
+                    || info.contains("Manufacturer");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     // Varre a sub-rede procurando a camera (porta ONVIF 5000) e confirma
     // a identidade pelo numero de serie ONVIF salvo do canal.
     private static String findCameraIp(Context ctx, Session session, int channel, String knownIp,
@@ -150,7 +189,13 @@ public class CamRecorder {
         try {
             String serial = ctx.getSharedPreferences("nas", Context.MODE_PRIVATE)
                     .getString("cam_ch" + channel + "_serial", "");
+            boolean pin = pinPasswordOn(ctx, channel);
+            if (pin) log(session, "Senha fixada: procurando a camera pela senha (o IP pode ter mudado)...");
             String prefix = knownIp.substring(0, knownIp.lastIndexOf('.') + 1);
+            java.util.List<String> otherCams = new java.util.ArrayList<>();
+            java.util.List<String> otherIds = new java.util.ArrayList<>();
+            java.util.List<String> pinAccepted = new java.util.ArrayList<>();
+            java.util.List<String> pinAcceptedIds = new java.util.ArrayList<>();
             for (int i = 1; i < 255; i++) {
                 if (session.stopFlag) return null;
                 String candidate = prefix + i;
@@ -163,31 +208,161 @@ public class CamRecorder {
                     try { probe.close(); } catch (Exception ignored) {}
                 }
                 String foundSerial = cameraIdentity(candidate, user, pass);
-                if (foundSerial.isEmpty()) continue;
-                // nunca rouba a camera de outro canal
+                boolean authOk = pin && onvifAuthOk(candidate, user, pass);
+                if (foundSerial.isEmpty() && !authOk) continue;
+                log(session, "Camera respondendo ONVIF em " + candidate
+                        + (foundSerial.isEmpty() ? " (sem identidade)" : " (identidade: " + foundSerial + ")")
+                        + (pin ? " - senha fixada " + (authOk ? "ACEITA" : "recusada") : ""));
                 boolean claimedByOther = false;
                 for (int other = 0; other < MAX_CHANNELS; other++) {
                     if (other == channel) continue;
                     String otherSerial = ctx.getSharedPreferences("nas", Context.MODE_PRIVATE)
                             .getString("cam_ch" + other + "_serial", "");
-                    if (!foundSerial.isEmpty() && foundSerial.equals(otherSerial)) {
+                    if (!foundSerial.isEmpty() && identityMatches(otherSerial, foundSerial)) {
                         claimedByOther = true;
                         break;
                     }
                 }
-                if (claimedByOther) continue;
-                if (serial == null || serial.isEmpty()) {
-                    if (!foundSerial.isEmpty()) {
-                        ctx.getSharedPreferences("nas", Context.MODE_PRIVATE).edit()
-                                .putString("cam_ch" + channel + "_serial", foundSerial).apply();
-                    }
-                    return candidate;
+                if (claimedByOther) {
+                    log(session, "Camera em " + candidate + " pertence a outro canal, ignorando.");
+                    continue;
                 }
-                if (serial.equals(foundSerial)) return candidate;
+                if (pin) {
+                    // Senha fixada: cada camera tem sua propria senha, entao
+                    // a senha aceita JA identifica a camera. Coleta todas
+                    // as que aceitam; a decisao (desempate por serial, se
+                    // houver mais de uma) acontece depois da varredura.
+                    if (authOk) {
+                        pinAccepted.add(candidate);
+                        pinAcceptedIds.add(foundSerial);
+                    } else if (!foundSerial.isEmpty() && serial != null && !serial.isEmpty()
+                            && identityMatches(serial, foundSerial)) {
+                        log(session, "Camera em " + candidate + " e a deste canal, "
+                                + "mas a senha fixada foi recusada. Confira a senha.");
+                    } else if (!foundSerial.isEmpty()) {
+                        otherCams.add(candidate);
+                        otherIds.add(foundSerial);
+                    }
+                    continue;
+                }
+                if (serial != null && !serial.isEmpty()) {
+                    if (identityMatches(serial, foundSerial)) return candidate;
+                    otherCams.add(candidate);
+                    otherIds.add(foundSerial);
+                } else {
+                    otherCams.add(candidate);
+                    otherIds.add(foundSerial);
+                }
+            }
+            if (pin) {
+                if (pinAccepted.size() == 1) {
+                    String id = pinAcceptedIds.get(0);
+                    // A senha identifica a camera; o serial registrado e
+                    // so uma rede de seguranca: se divergir, avisa e
+                    // atualiza o registro (nao bloqueia a adocao).
+                    if (serial != null && !serial.isEmpty() && id != null && !id.isEmpty()
+                            && !identityMatches(serial, id))
+                        log(session, "Aviso: senha fixada aceita em " + pinAccepted.get(0)
+                                + ", mas a identidade (" + id + ") difere da registrada ("
+                                + serial + "). Como a senha identifica a camera, "
+                                + "o registro de identidade foi atualizado.");
+                    if (id != null && !id.isEmpty()) {
+                        ctx.getSharedPreferences("nas", Context.MODE_PRIVATE).edit()
+                                .putString("cam_ch" + channel + "_serial", id).apply();
+                        log(session, "Identidade da camera registrada para este canal: " + id);
+                    }
+                    log(session, "Senha fixada confirmada: camera encontrada em novo IP: "
+                            + pinAccepted.get(0));
+                    return pinAccepted.get(0);
+                }
+                if (pinAccepted.size() > 1) {
+                    StringBuilder sb = new StringBuilder();
+                    for (int i = 0; i < pinAccepted.size(); i++)
+                        sb.append(pinAccepted.get(i)).append(" (").append(pinAcceptedIds.get(i)).append(") ");
+                    // Mais de uma aceitou a mesma senha: o serial registrado
+                    // desempata; sem ele, nenhuma e adotada.
+                    if (serial != null && !serial.isEmpty()) {
+                        for (int i = 0; i < pinAccepted.size(); i++) {
+                            if (identityMatches(serial, pinAcceptedIds.get(i))) {
+                                log(session, "Varias cameras aceitam a senha fixada ("
+                                        + sb.toString().trim() + "), mas a identidade registrada "
+                                        + "aponta para " + pinAccepted.get(i) + " - adotada.");
+                                return pinAccepted.get(i);
+                            }
+                        }
+                    }
+                    log(session, "Varias cameras aceitam a mesma senha fixada: "
+                            + sb.toString().trim()
+                            + " - nenhuma foi adotada. Troque a senha de uma delas no app Yoosee "
+                            + "para cada camera ter a sua.");
+                    session.status = "varias cameras com a mesma senha";
+                    return null;
+                }
+                log(session, "Nenhuma camera na rede aceitou a senha fixada. Confira a senha do canal.");
+                session.status = "senha fixada nao aceita por nenhuma camera";
+                return null;
+            }
+            if (serial == null || serial.isEmpty()) {
+                if (otherCams.size() == 1) {
+                    // So ha uma camera na rede e este canal ainda nao tem
+                    // identidade registrada: ela so pode ser a camera 1.
+                    ctx.getSharedPreferences("nas", Context.MODE_PRIVATE).edit()
+                            .putString("cam_ch" + channel + "_serial", otherIds.get(0)).apply();
+                    log(session, "Identidade da camera registrada para este canal: " + otherIds.get(0));
+                    return otherCams.get(0);
+                }
+                if (otherCams.size() > 1) {
+                    StringBuilder sb = new StringBuilder();
+                    for (int i = 0; i < otherCams.size(); i++)
+                        sb.append(otherCams.get(i)).append(" (").append(otherIds.get(i)).append(") ");
+                    log(session, "Camera deste canal nao encontrada; varias cameras na rede: "
+                            + sb.toString().trim()
+                            + " - nenhuma foi adotada. Confira o IP do canal.");
+                    session.status = "camera nao encontrada; varias na rede";
+                    return null;
+                }
+            } else {
+                if (!otherCams.isEmpty()) {
+                    StringBuilder sb = new StringBuilder();
+                    for (int i = 0; i < otherCams.size(); i++)
+                        sb.append(otherCams.get(i)).append(" (").append(otherIds.get(i)).append(") ");
+                    log(session, "Camera " + (channel + 1) + " nao encontrada; outra camera encontrada em "
+                            + sb.toString().trim() + " - nao e a camera deste canal, nao foi adotada.");
+                    session.status = "camera " + (channel + 1) + " nao encontrada";
+                } else {
+                    log(session, "Camera " + (channel + 1) + " nao encontrada na rede.");
+                    session.status = "camera " + (channel + 1) + " nao encontrada";
+                }
             }
         } catch (Exception ignored) {
         }
         return null;
+    }
+
+    // Compara identidades "MAC|serial": so declara "camera diferente"
+    // quando um campo presente dos dois lados discorda. Se um lado nao
+    // informou MAC ou serial (Yoosee as vezes devolve serial vazio), a
+    // comparacao e inconclusiva e nao bloqueia.
+    static boolean identityMatches(String saved, String found) {
+        if (saved == null || saved.isEmpty() || found == null || found.isEmpty()) return true;
+        String savedMac = macPart(saved), foundMac = macPart(found);
+        if (!savedMac.isEmpty() && !foundMac.isEmpty()
+                && !savedMac.equalsIgnoreCase(foundMac)) return false;
+        String savedSerial = serialPart(saved), foundSerial = serialPart(found);
+        if (!savedSerial.isEmpty() && !foundSerial.isEmpty()
+                && !savedSerial.equals(foundSerial)) return false;
+        return true;
+    }
+
+    private static String macPart(String identity) {
+        for (String part : identity.split("\\|"))
+            if (part.contains(":")) return part.trim();
+        return "";
+    }
+
+    private static String serialPart(String identity) {
+        String[] parts = identity.split("\\|");
+        return parts.length > 1 ? parts[parts.length - 1].trim() : "";
     }
 
     private static String cameraIdentity(String ip, String user, String pass) {
@@ -215,6 +390,135 @@ public class CamRecorder {
         java.util.regex.Matcher m = java.util.regex.Pattern
                 .compile("<[^>]*" + tag + "[^>]*>([^<]+)<").matcher(xml);
         return m.find() ? m.group(1).trim() : "";
+    }
+
+    // ---------- DESCRIBE robusto (Yoosee / RtspServer barato) ----------
+    static class Variant {
+        int kind; String uri; String label;
+        Variant(int kind, String uri, String label) { this.kind = kind; this.uri = uri; this.label = label; }
+    }
+
+    static class DescribeResult {
+        Rtsp rtsp; String resp; String uri; String label;
+        DescribeResult(Rtsp rtsp, String resp, String uri, String label) {
+            this.rtsp = rtsp; this.resp = resp; this.uri = uri; this.label = label;
+        }
+    }
+
+    static String sanitizeUrl(String url) {
+        if (url == null) return "";
+        return url.replaceAll("://[^@/]+@", "://");
+    }
+
+    private static String sanitizeResp(String resp) {
+        if (resp == null) return "";
+        String r = sanitizeUrl(resp).replace("\n", " / ").replace("\r", "");
+        return r.length() > 600 ? r.substring(0, 600) + "..." : r;
+    }
+
+    private static Rtsp openRtsp(String ip, int port) throws Exception {
+        Rtsp rtsp = new Rtsp();
+        rtsp.socket = new Socket(InetAddress.getByName(ip), port);
+        rtsp.socket.setSoTimeout(10000);
+        rtsp.reader = new BufferedReader(new InputStreamReader(rtsp.socket.getInputStream(), "UTF-8"));
+        rtsp.out = rtsp.socket.getOutputStream();
+        return rtsp;
+    }
+
+    // Formas de DESCRIBE, em ordem. 0=URL original absoluta,
+    // 1=somente o caminho, 2="rtsp:/ip/caminho" (a que o BlueIris usa
+    // com Yoosee e funciona), 3=absoluta sem porta/usuario,
+    // 4=absoluta com usuario/senha, 5/6=mesmas formas no /onvif2.
+    static java.util.List<Variant> buildDescribeVariants(String url, String ip,
+            String user, String pass, int prefKind) {
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("^rtsp://(?:[^@/]+@)?([^:/]+)(?::(\\d+))?(/.*)?$")
+                .matcher(url == null ? "" : url.trim());
+        String host = ip;
+        String path = "/onvif1";
+        if (m.find()) {
+            if (m.group(1) != null && !m.group(1).isEmpty()) host = m.group(1);
+            if (m.group(3) != null && !m.group(3).isEmpty()) path = m.group(3);
+        }
+        String path2 = path.startsWith("/onvif1") ? "/onvif2" + path.substring(7) : null;
+        java.util.List<Variant> out = new java.util.ArrayList<>();
+        addVariant(out, 0, url, "URL original (absoluta)");
+        addVariant(out, 1, path, "somente o caminho (" + path + ")");
+        addVariant(out, 2, "rtsp:/" + host + path, "rtsp:/ip/caminho (estilo BlueIris/Yoosee)");
+        addVariant(out, 3, "rtsp://" + host + path, "absoluta sem porta e sem usuario");
+        if (user != null && !user.isEmpty() && (url == null || !url.contains("@")))
+            addVariant(out, 4, "rtsp://" + user + ":" + pass + "@" + host + ":554" + path,
+                    "absoluta com usuario e senha");
+        if (path2 != null) {
+            addVariant(out, 5, path2, "somente o caminho (" + path2 + ")");
+            addVariant(out, 6, "rtsp:/" + host + path2, "rtsp:/ip/onvif2");
+        }
+        if (prefKind >= 0) {
+            java.util.List<Variant> first = new java.util.ArrayList<>();
+            java.util.List<Variant> rest = new java.util.ArrayList<>();
+            for (Variant v : out) (v.kind == prefKind ? first : rest).add(v);
+            first.addAll(rest);
+            return first;
+        }
+        return out;
+    }
+
+    private static void addVariant(java.util.List<Variant> out, int kind, String uri, String label) {
+        if (uri == null || uri.isEmpty()) return;
+        for (Variant v : out) if (v.uri.equals(uri)) return;
+        out.add(new Variant(kind, uri, label));
+    }
+
+    private static String describeOnce(Rtsp rtsp, String uri, String user, String pass) throws Exception {
+        String resp = rtsp.request("DESCRIBE", uri, "Accept: application/sdp\r\n");
+        if (resp.contains("401")) {
+            String realm = grab(resp, "realm=\"", "\"");
+            String nonce = grab(resp, "nonce=\"", "\"");
+            if (realm != null && nonce != null) {
+                String ha1 = md5(user + ":" + realm + ":" + pass);
+                String ha2 = md5("DESCRIBE:" + uri);
+                String response = md5(ha1 + ":" + nonce + ":" + ha2);
+                rtsp.authHeader = "Digest username=\"" + user + "\", realm=\"" + realm
+                        + "\", nonce=\"" + nonce + "\", uri=\"" + uri
+                        + "\", response=\"" + response + "\"";
+            } else {
+                rtsp.authHeader = "Basic " + Base64.encodeToString(
+                        (user + ":" + pass).getBytes("UTF-8"), Base64.NO_WRAP);
+            }
+            resp = rtsp.request("DESCRIBE", uri, "Accept: application/sdp\r\n");
+        }
+        return resp;
+    }
+
+    private static DescribeResult describeWithFallbacks(Session session, Context ctx, String ip,
+            String url, String user, String pass, java.util.List<Variant> variants) throws Exception {
+        java.util.regex.Matcher pm = java.util.regex.Pattern
+                .compile("^rtsp://(?:[^@/]+@)?[^:/]+:(\\d+)/").matcher(url == null ? "" : url);
+        int port = pm.find() ? Integer.parseInt(pm.group(1)) : 554;
+        String lastResp = "";
+        Rtsp rtsp = openRtsp(ip, port);
+        for (Variant v : variants) {
+            try {
+                rtsp.authHeader = ""; // cada forma faz sua propria negociacao de auth
+                log(session, "Tentando DESCRIBE (" + v.label + "): " + sanitizeUrl(v.uri));
+                String resp = describeOnce(rtsp, v.uri, user, pass);
+                if (resp.contains("200")) {
+                    ctx.getSharedPreferences("nas", Context.MODE_PRIVATE).edit()
+                            .putInt("cam_ch" + session.channel + "_describe_kind", v.kind).apply();
+                    return new DescribeResult(rtsp, resp, v.uri, v.label);
+                }
+                lastResp = resp;
+                log(session, "DESCRIBE recusado (" + v.label + "): " + sanitizeResp(resp));
+            } catch (Exception e) {
+                lastResp = e.getMessage() == null ? "" : e.getMessage();
+                log(session, "DESCRIBE falhou (" + v.label + "): " + lastResp);
+                try { rtsp.socket.close(); } catch (Exception ignored) {}
+                rtsp = openRtsp(ip, port);
+            }
+        }
+        try { rtsp.socket.close(); } catch (Exception ignored) {}
+        throw new Exception("Camera recusou o DESCRIBE em todas as formas. Ultima resposta: "
+                + sanitizeResp(lastResp));
     }
 
     // ---------- RTSP ----------
@@ -290,49 +594,40 @@ public class CamRecorder {
         } catch (Exception e) {
             log(session, "ONVIF nao respondeu (" + e.getMessage() + "), usando endereco padrao.");
         }
-        // Aprende a identidade (serial) da camera deste canal na conexao boa
-        try {
-            String foundSerial = cameraIdentity(ip, user, pass);
-            if (!foundSerial.isEmpty()) {
-                String saved = ctx.getSharedPreferences("nas", Context.MODE_PRIVATE)
-                        .getString("cam_ch" + session.channel + "_serial", "");
-                if (!foundSerial.isEmpty() && (saved == null || saved.isEmpty())) {
-                    ctx.getSharedPreferences("nas", Context.MODE_PRIVATE).edit()
-                            .putString("cam_ch" + session.channel + "_serial", foundSerial).apply();
-                    log(session, "Identidade da camera registrada para este canal.");
-                }
+        // Identidade da camera neste IP: se o canal ja tem uma camera
+        // registrada e a identidade nao bate, este IP nao e a camera 1
+        // (outra camera Yoosee, mesmo senha) - nao grava dela.
+        String foundSerial = "";
+        try { foundSerial = cameraIdentity(ip, user, pass); } catch (Exception ignored) {}
+        if (!foundSerial.isEmpty()) {
+            String saved = ctx.getSharedPreferences("nas", Context.MODE_PRIVATE)
+                    .getString("cam_ch" + session.channel + "_serial", "");
+            log(session, "Identidade da camera em " + ip + ": " + foundSerial);
+            if (saved != null && !saved.isEmpty() && !identityMatches(saved, foundSerial)) {
+                throw new Exception("IP " + ip + " nao e a camera deste canal (identidade "
+                        + foundSerial + " diferente da registrada " + saved + ")");
             }
-        } catch (Exception ignored) {
+            if (saved == null || saved.isEmpty()) {
+                ctx.getSharedPreferences("nas", Context.MODE_PRIVATE).edit()
+                        .putString("cam_ch" + session.channel + "_serial", foundSerial).apply();
+                log(session, "Identidade da camera registrada para este canal: " + foundSerial);
+            }
         }
-        log(session, "Conectando em " + url.replaceAll("://[^@/]+@", "://") + " ...");
-        Rtsp rtsp = new Rtsp();
+        log(session, "Conectando em " + sanitizeUrl(url) + " ...");
+        // DESCRIBE com tentativas em varias formas: o servidor RTSP
+        // barato da Yoosee (HiSilicon RtspServer) rejeita com 400 a forma
+        // absoluta completa que o BlueIris usa e aceita ("rtsp:/ip/onvif1",
+        // sem "//" e sem porta). Tenta cada forma uma vez, nesta ordem,
+        // e guarda a que funcionou para tentar ela primeiro da proxima vez.
+        int prefKind = ctx.getSharedPreferences("nas", Context.MODE_PRIVATE)
+                .getInt("cam_ch" + session.channel + "_describe_kind", -1);
+        java.util.List<Variant> variants = buildDescribeVariants(url, ip, user, pass, prefKind);
+        DescribeResult dr = describeWithFallbacks(session, ctx, ip, url, user, pass, variants);
+        Rtsp rtsp = dr.rtsp;
+        String resp = dr.resp;
+        url = dr.uri; // a forma aceita passa a ser usada no SETUP/PLAY
         rtsp.base = url;
-        rtsp.socket = new Socket(InetAddress.getByName(ip), 554);
-        rtsp.socket.setSoTimeout(10000);
-        rtsp.reader = new BufferedReader(new InputStreamReader(rtsp.socket.getInputStream(), "UTF-8"));
-        rtsp.out = rtsp.socket.getOutputStream();
-
-        String resp = rtsp.request("DESCRIBE", url, "Accept: application/sdp\r\n");
-        if (resp.contains("401")) {
-            // Digest ou Basic
-            String realm = grab(resp, "realm=\"", "\"");
-            String nonce = grab(resp, "nonce=\"", "\"");
-            if (realm != null && nonce != null) {
-                String uri = url;
-                String ha1 = md5(user + ":" + realm + ":" + pass);
-                String ha2 = md5("DESCRIBE:" + uri);
-                String response = md5(ha1 + ":" + nonce + ":" + ha2);
-                rtsp.authHeader = "Digest username=\"" + user + "\", realm=\"" + realm
-                        + "\", nonce=\"" + nonce + "\", uri=\"" + uri
-                        + "\", response=\"" + response + "\"";
-            } else {
-                rtsp.authHeader = "Basic " + Base64.encodeToString(
-                        (user + ":" + pass).getBytes("UTF-8"), Base64.NO_WRAP);
-            }
-            resp = rtsp.request("DESCRIBE", url, "Accept: application/sdp\r\n");
-        }
-        if (!resp.contains("200")) throw new Exception("Camera recusou (verifique IP/senha/NVR ligado): "
-                + resp.split("\n")[0]);
+        log(session, "DESCRIBE aceito com: " + dr.label);
         String sdp = resp.substring(resp.indexOf("\n\n") + 2);
         log(session, "Camera respondeu. Preparando gravacao...");
 
