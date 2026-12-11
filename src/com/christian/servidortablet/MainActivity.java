@@ -714,6 +714,25 @@ public class MainActivity extends Activity {
                     FrameLayout.LayoutParams.WRAP_CONTENT,
                     android.view.Gravity.CENTER));
             mineCard.addView(bdsLockWrap);
+            Button bdsCleanupButton = button("Limpar dados do servidor oficial", false);
+            bdsCleanupButton.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    new android.app.AlertDialog.Builder(MainActivity.this)
+                            .setTitle("Limpar dados do servidor oficial?")
+                            .setMessage("Apaga as bibliotecas, o servidor baixado e o mundo do servidor oficial (MeuAndroidMine) para liberar espaco. O servidor Mine, o NAS e as cameras nao sao afetados.")
+                            .setPositiveButton("Limpar", new android.content.DialogInterface.OnClickListener() {
+                                @Override public void onClick(android.content.DialogInterface d, int w) {
+                                    BdsServer.cleanup(MainActivity.this);
+                                    android.widget.Toast.makeText(MainActivity.this, "Dados do servidor oficial apagados.", android.widget.Toast.LENGTH_LONG).show();
+                                    refreshMineUi();
+                                }
+                            })
+                            .setNegativeButton("Cancelar", null)
+                            .show();
+                }
+            });
+            mineCard.addView(bdsCleanupButton);
             mineCard.addView(text("Aparelhos conectados", 17, DARK, true));
             minePlayersView = text("Nenhum aparelho conectado", 15, MUTED, false);
             minePlayersView.setPadding(0, dp(6), 0, dp(4));
