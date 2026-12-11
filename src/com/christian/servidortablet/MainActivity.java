@@ -81,7 +81,11 @@ public class MainActivity extends Activity {
     private TextView mineAddressView;
     private TextView mineLogView;
     private Button mineToggleButton;
+    private Button bdsToggleButton;
+    private TextView bdsStatusView;
     private TextView minePlayersView;
+    private LinearLayout mineModsList;
+    private String mineModsSignature = "";
 
     private TextView statusView;
     private TextView addressView;
@@ -143,6 +147,11 @@ public class MainActivity extends Activity {
         if (modo < 0) modo = getSharedPreferences("nas", MODE_PRIVATE).getBoolean("modo_mine", false) ? 1 : 0;
         mineMode = modo == 1;
         camMode = modo == 2;
+        if (isModIntent(getIntent())) {
+            mineMode = true;
+            camMode = false;
+            getSharedPreferences("nas", MODE_PRIVATE).edit().putInt("modo", 1).apply();
+        }
         if (darkMode) {
             DARK = Color.rgb(240, 247, 240);
             MUTED = Color.rgb(160, 175, 165);
@@ -679,6 +688,32 @@ public class MainActivity extends Activity {
                 }
             });
             mineCard.addView(mineToggleButton);
+            bdsStatusView = text("Servidor oficial: desligado", 16, MUTED, false);
+            bdsStatusView.setPadding(0, dp(8), 0, dp(4));
+            mineCard.addView(bdsStatusView);
+            FrameLayout bdsLockWrap = new FrameLayout(this);
+            bdsToggleButton = button("Ligar servidor oficial da Mojang", false);
+            bdsToggleButton.setEnabled(false);
+            bdsToggleButton.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    refreshMineUi();
+                }
+            });
+            bdsLockWrap.addView(bdsToggleButton, new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    android.view.Gravity.CENTER));
+            android.widget.ImageView bdsPlaque = new android.widget.ImageView(this);
+            bdsPlaque.setImageResource(R.drawable.placa_novidade);
+            bdsPlaque.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+            bdsPlaque.setAdjustViewBounds(true);
+            bdsPlaque.setClickable(false);
+            bdsLockWrap.addView(bdsPlaque, new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    android.view.Gravity.CENTER));
+            mineCard.addView(bdsLockWrap);
             mineCard.addView(text("Aparelhos conectados", 17, DARK, true));
             minePlayersView = text("Nenhum aparelho conectado", 15, MUTED, false);
             minePlayersView.setPadding(0, dp(6), 0, dp(4));
@@ -694,6 +729,30 @@ public class MainActivity extends Activity {
                 }
             });
             mineCard.addView(importWorld);
+            Button mcpedl = button("Abrir MCPEDL (mods)", false);
+            mcpedl.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    startActivity(new Intent(Intent.ACTION_VIEW,
+                            android.net.Uri.parse("https://mcpedl.com/")));
+                }
+            });
+            mineCard.addView(mcpedl);
+            Button installMod = button("Instalar mod (.mcpack/.mcaddon)", false);
+            installMod.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    intent.setType("*/*");
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    startActivityForResult(intent, 78);
+                }
+            });
+            mineCard.addView(installMod);
+            mineCard.addView(text("Mods no servidor", 17, DARK, true));
+            mineModsList = new LinearLayout(this);
+            mineModsList.setOrientation(LinearLayout.VERTICAL);
+            mineCard.addView(mineModsList);
             mineCard.addView(text("Addons e plugins: coloque os arquivos nas pastas "
                     + "resource_packs e plugins dentro da pasta do servidor, pelo NAS. "
                     + "Na primeira vez que ligar, o app baixa o motor do servidor "
@@ -891,6 +950,7 @@ public class MainActivity extends Activity {
         frame.addView(splash, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         setContentView(frame);
+        handleModIntent(getIntent());
 
         splashIcon.setAlpha(0f);
         splashIcon.setScaleX(0.7f);
@@ -1306,6 +1366,120 @@ public class MainActivity extends Activity {
         refreshCamChannelList();
     }
 
+    private boolean isModIntent(Intent intent) {
+        if (intent == null) return false;
+        android.net.Uri data = intent.getData();
+        if (data == null && Intent.ACTION_SEND.equals(intent.getAction())) {
+            data = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+        }
+        if (data == null) return false;
+        String name = displayName(data).toLowerCase();
+        return name.endsWith(".mcpack") || name.endsWith(".mcaddon")
+                || name.endsWith(".mcworld") || Intent.ACTION_VIEW.equals(intent.getAction());
+    }
+
+    private String displayName(android.net.Uri uri) {
+        String name = uri.getLastPathSegment();
+        try {
+            android.database.Cursor cursor = getContentResolver().query(uri, null, null, null, null);
+            if (cursor != null && cursor.moveToFirst()) {
+                int idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0 && cursor.getString(idx) != null) name = cursor.getString(idx);
+                cursor.close();
+            }
+        } catch (Exception ignored) {
+        }
+        return name == null ? "mod.mcpack" : name;
+    }
+
+    private void handleModIntent(Intent intent) {
+        if (!isModIntent(intent)) return;
+        android.net.Uri data = intent.getData();
+        if (data == null) data = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+        if (data == null) return;
+        try {
+            String name = displayName(data);
+            java.io.InputStream input = getContentResolver().openInputStream(data);
+            if (name.toLowerCase().endsWith(".mcworld")) {
+                MineServer.importWorld(this, input,
+                        "importado-" + System.currentTimeMillis() % 100000);
+                Toast.makeText(this, "Importando mundo " + name + "...", Toast.LENGTH_LONG).show();
+            } else {
+                MineServer.installMod(this, input, name);
+                Toast.makeText(this, "Instalando mod " + name + " no servidor...",
+                        Toast.LENGTH_LONG).show();
+            }
+        } catch (Exception e) {
+            Toast.makeText(this, "Erro ao importar: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleModIntent(intent);
+    }
+
+    private void refreshModsPanel() {
+        if (mineModsList == null) return;
+        java.util.List<String[]> mods = MineServer.listMods(this);
+        StringBuilder sig = new StringBuilder();
+        for (String[] m : mods) sig.append(m[0]).append(m[1]).append(";");
+        if (sig.toString().equals(mineModsSignature)) return;
+        mineModsSignature = sig.toString();
+        mineModsList.removeAllViews();
+        if (mods.isEmpty()) {
+            mineModsList.addView(text("Nenhum mod instalado ainda.", 14, MUTED, false));
+            return;
+        }
+        for (final String[] mod : mods) {
+            final boolean active = "1".equals(mod[1]);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setPadding(0, dp(8), 0, dp(8));
+            row.addView(text(mod[0] + (active ? "  (ativo)" : "  (desativado)"),
+                    15, DARK, true));
+            LinearLayout buttons = new LinearLayout(this);
+            buttons.setOrientation(LinearLayout.HORIZONTAL);
+            Button toggle = button(active ? "Desativar" : "Ativar", active);
+            toggle.setLayoutParams(new LinearLayout.LayoutParams(0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+            toggle.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    MineServer.setModActive(MainActivity.this, mod[0], !active);
+                    mineModsSignature = "";
+                    refreshModsPanel();
+                    Toast.makeText(MainActivity.this,
+                            "Reinicie o servidor para aplicar.", Toast.LENGTH_SHORT).show();
+                }
+            });
+            buttons.addView(toggle);
+            Button delete = button("Apagar", false);
+            delete.setLayoutParams(new LinearLayout.LayoutParams(0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+            delete.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    new android.app.AlertDialog.Builder(MainActivity.this)
+                            .setTitle("Apagar mod?")
+                            .setMessage(mod[0])
+                            .setPositiveButton("Apagar", new android.content.DialogInterface.OnClickListener() {
+                                @Override public void onClick(android.content.DialogInterface d, int w) {
+                                    MineServer.deleteMod(MainActivity.this, mod[0]);
+                                    mineModsSignature = "";
+                                    refreshModsPanel();
+                                }
+                            })
+                            .setNegativeButton("Cancelar", null)
+                            .show();
+                }
+            });
+            buttons.addView(delete);
+            row.addView(buttons);
+            mineModsList.addView(row);
+        }
+    }
+
     private void refreshMineUi() {
         if (mineStatusView == null) return;
         boolean running = MineServer.isRunning();
@@ -1319,12 +1493,23 @@ public class MainActivity extends Activity {
         mineToggleButton.setText(running || MineServer.starting
                 ? "Desligar servidor Mine" : "Ligar servidor Mine");
         styleButton(mineToggleButton, running && !MineServer.starting);
+        if (bdsStatusView != null) {
+            bdsStatusView.setText(BdsServer.starting ? "Servidor oficial: ligando/baixando..."
+                    : BdsServer.isRunning() ? "Servidor oficial: ligado - porta 19132"
+                    : "Servidor oficial: desligado");
+        }
+        if (bdsToggleButton != null) {
+            bdsToggleButton.setText("Ligar servidor oficial da Mojang");
+            bdsToggleButton.setEnabled(false);
+            styleButton(bdsToggleButton, false);
+        }
         if (minePlayersView != null) {
             String players = MineServer.connectedPlayers();
             if (!players.contentEquals(minePlayersView.getText())) {
                 minePlayersView.setText(players);
             }
         }
+        refreshModsPanel();
         String log = MineServer.log();
         if (!log.contentEquals(mineLogView.getText())) mineLogView.setText(log);
     }
@@ -1332,6 +1517,23 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == 78 && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            try {
+                java.io.InputStream input = getContentResolver().openInputStream(data.getData());
+                String name = "mod-" + System.currentTimeMillis() % 100000 + ".mcpack";
+                android.database.Cursor cursor = getContentResolver().query(data.getData(),
+                        null, null, null, null);
+                if (cursor != null && cursor.moveToFirst()) {
+                    int idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME);
+                    if (idx >= 0 && cursor.getString(idx) != null) name = cursor.getString(idx);
+                    cursor.close();
+                }
+                MineServer.installMod(this, input, name);
+                Toast.makeText(this, "Instalando mod...", Toast.LENGTH_SHORT).show();
+            } catch (Exception e) {
+                Toast.makeText(this, "Erro: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            }
+        }
         if (requestCode == 77 && resultCode == RESULT_OK && data != null && data.getData() != null) {
             try {
                 java.io.InputStream input = getContentResolver().openInputStream(data.getData());
