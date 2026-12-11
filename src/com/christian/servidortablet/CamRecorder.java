@@ -530,6 +530,70 @@ public class CamRecorder {
         return url.replaceAll("://[^@/]+@", "://");
     }
 
+    // Percent-encode de usuario/senha para embutir numa URL (RFC 3986):
+    // tudo que nao for "unreserved" vira %XX, em UTF-8. Sem isso, uma
+    // senha com @ : / # ? quebra o parse da URI e o servidor devolve 400.
+    static String encodeUserinfo(String s) {
+        if (s == null) return "";
+        StringBuilder sb = new StringBuilder();
+        try {
+            for (byte b : s.getBytes("UTF-8")) {
+                int c = b & 0xFF;
+                if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+                        || c == '-' || c == '_' || c == '.' || c == '~') sb.append((char) c);
+                else sb.append(String.format("%%%02X", c));
+            }
+        } catch (Exception ignored) {}
+        return sb.toString();
+    }
+
+    // Devolve a URL com o userinfo (se houver) percent-encoded; sem
+    // userinfo, devolve a URL como esta. Nunca se envia usuario/senha
+    // crus numa linha de requisicao RTSP.
+    static String encodeUserinfoInUrl(String url) {
+        if (url == null) return "";
+        int schemeEnd = url.indexOf("://");
+        if (schemeEnd < 0) return url;
+        int slashAfter = url.indexOf('/', schemeEnd + 3);
+        int at = url.lastIndexOf('@', slashAfter < 0 ? url.length() : slashAfter);
+        if (at <= schemeEnd) return url;
+        String userinfo = url.substring(schemeEnd + 3, at);
+        int colon = userinfo.indexOf(':');
+        String enc = colon < 0 ? encodeUserinfo(userinfo)
+                : encodeUserinfo(userinfo.substring(0, colon)) + ":"
+                        + encodeUserinfo(userinfo.substring(colon + 1));
+        return url.substring(0, schemeEnd + 3) + enc + url.substring(at);
+    }
+
+    // Extrai host e caminho de uma URL RTSP, ignorando qualquer
+    // userinfo embutido (que pode conter @ na senha e confundir regex).
+    // Retorna {host, path}; usa o IP do canal se a URL nao trouxer host.
+    static String[] parseRtspHostPath(String url, String ip) {
+        String clean = url == null ? "" : url.trim();
+        int schemeEnd = clean.indexOf("://");
+        if (schemeEnd >= 0) {
+            int slashAfter = clean.indexOf('/', schemeEnd + 3);
+            int at = clean.lastIndexOf('@', slashAfter < 0 ? clean.length() : slashAfter);
+            if (at > schemeEnd) clean = clean.substring(0, schemeEnd + 3) + clean.substring(at + 1);
+        }
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("^rtsp://([^:/]+)(?::(\\d+))?(/.*)?$").matcher(clean);
+        String host = ip;
+        String path = "/onvif1";
+        if (m.find()) {
+            if (m.group(1) != null && !m.group(1).isEmpty()) host = m.group(1);
+            if (m.group(3) != null && !m.group(3).isEmpty()) path = m.group(3);
+        }
+        return new String[]{host, path};
+    }
+
+    // A forma padrao absoluta COM porta e SEM usuario: a URI usada no
+    // OPTIONS e a primeira tentativa de DESCRIBE.
+    static String absoluteNoUserinfoUri(String url, String ip) {
+        String[] hp = parseRtspHostPath(url, ip);
+        return "rtsp://" + hp[0] + ":554" + hp[1];
+    }
+
     private static String sanitizeResp(String resp) {
         if (resp == null) return "";
         String r = sanitizeUrl(resp).replace("\n", " / ").replace("\r", "");
@@ -545,33 +609,40 @@ public class CamRecorder {
         return rtsp;
     }
 
-    // Formas de DESCRIBE, em ordem. 0=URL original absoluta,
-    // 1=somente o caminho, 2="rtsp:/ip/caminho" (a que o BlueIris usa
-    // com Yoosee e funciona), 3=absoluta sem porta/usuario,
-    // 4=absoluta com usuario/senha, 5/6=mesmas formas no /onvif2.
+    // Formas de DESCRIBE, em ordem. 7=absoluta COM porta e SEM usuario
+    // (rtsp://ip:554/onvif1) — a forma padrao, tentada PRIMEIRO agora:
+    // ela nunca tinha sido tentada, e e a que o servidor Yoosee mais
+    // provavelmente aceita. O servidor devolve 400 para a URL com
+    // usuario/senha embutidos (pior se a senha tiver caracteres
+    // especiais como @ : / # ?, que quebram o parse da URI) e fecha a
+    // conexao para a forma sem porta. A autenticacao vai SEMPRE pelo
+    // cabecalho Authorization (Digest apos 401), nunca crua na URL.
+    // 0=URL original absoluta (userinfo percent-encoded), 1=somente o
+    // caminho, 2="rtsp:/ip/caminho" (estilo BlueIris/Yoosee),
+    // 3=absoluta sem porta/usuario, 4=absoluta com usuario/senha
+    // (percent-encoded), 5/6=mesmas formas no /onvif2, 8=absoluta com
+    // porta e sem usuario no /onvif2.
     static java.util.List<Variant> buildDescribeVariants(String url, String ip,
             String user, String pass, int prefKind) {
-        java.util.regex.Matcher m = java.util.regex.Pattern
-                .compile("^rtsp://(?:[^@/]+@)?([^:/]+)(?::(\\d+))?(/.*)?$")
-                .matcher(url == null ? "" : url.trim());
-        String host = ip;
-        String path = "/onvif1";
-        if (m.find()) {
-            if (m.group(1) != null && !m.group(1).isEmpty()) host = m.group(1);
-            if (m.group(3) != null && !m.group(3).isEmpty()) path = m.group(3);
-        }
+        String[] hp = parseRtspHostPath(url, ip);
+        String host = hp[0];
+        String path = hp[1];
         String path2 = path.startsWith("/onvif1") ? "/onvif2" + path.substring(7) : null;
         java.util.List<Variant> out = new java.util.ArrayList<>();
-        addVariant(out, 0, url, "URL original (absoluta)");
+        addVariant(out, 7, "rtsp://" + host + ":554" + path, "absoluta com porta e sem usuario");
+        addVariant(out, 0, encodeUserinfoInUrl(url), "URL original (absoluta)");
         addVariant(out, 1, path, "somente o caminho (" + path + ")");
         addVariant(out, 2, "rtsp:/" + host + path, "rtsp:/ip/caminho (estilo BlueIris/Yoosee)");
         addVariant(out, 3, "rtsp://" + host + path, "absoluta sem porta e sem usuario");
-        if (user != null && !user.isEmpty() && (url == null || !url.contains("@")))
-            addVariant(out, 4, "rtsp://" + user + ":" + pass + "@" + host + ":554" + path,
-                    "absoluta com usuario e senha");
+        if (user != null && !user.isEmpty())
+            addVariant(out, 4, "rtsp://" + encodeUserinfo(user) + ":"
+                    + encodeUserinfo(pass == null ? "" : pass)
+                    + "@" + host + ":554" + path, "absoluta com usuario e senha");
         if (path2 != null) {
             addVariant(out, 5, path2, "somente o caminho (" + path2 + ")");
             addVariant(out, 6, "rtsp:/" + host + path2, "rtsp:/ip/onvif2");
+            addVariant(out, 8, "rtsp://" + host + ":554" + path2,
+                    "absoluta com porta e sem usuario (/onvif2)");
         }
         if (prefKind >= 0) {
             java.util.List<Variant> first = new java.util.ArrayList<>();
@@ -610,17 +681,60 @@ public class CamRecorder {
         return resp;
     }
 
+    // OPTIONS antes do primeiro DESCRIBE, como fazem BlueIris/VLC:
+    // alguns servidores RTSP devolvem 400 para um DESCRIBE que chega
+    // sem um OPTIONS antes na mesma conexao. Negocia Digest/Basic se
+    // vier 401 (a senha vai so no cabecalho Authorization, nunca na
+    // URI). Melhor esforco: se falhar, o DESCRIBE ainda e tentado.
+    private static void optionsHandshake(Session session, Rtsp rtsp, String uri,
+                                         String user, String pass) throws Exception {
+        String resp = rtsp.request("OPTIONS", uri, null);
+        if (resp.contains("401")) {
+            String realm = grab(resp, "realm=\"", "\"");
+            String nonce = grab(resp, "nonce=\"", "\"");
+            if (realm != null && nonce != null) {
+                String ha1 = md5(user + ":" + realm + ":" + pass);
+                String ha2 = md5("OPTIONS:" + uri);
+                String response = md5(ha1 + ":" + nonce + ":" + ha2);
+                rtsp.authHeader = "Digest username=\"" + user + "\", realm=\"" + realm
+                        + "\", nonce=\"" + nonce + "\", uri=\"" + uri
+                        + "\", response=\"" + response + "\"";
+            } else {
+                rtsp.authHeader = "Basic " + Base64.encodeToString(
+                        (user + ":" + pass).getBytes("UTF-8"), Base64.NO_WRAP);
+            }
+            resp = rtsp.request("OPTIONS", uri, null);
+        }
+        log(session, "OPTIONS (" + sanitizeUrl(uri) + "): " + sanitizeResp(resp));
+        rtsp.authHeader = ""; // o DESCRIBE faz sua propria negociacao
+        rtsp.session = ""; // a sessao do OPTIONS nao vale para o DESCRIBE
+    }
+
     private static DescribeResult describeWithFallbacks(Session session, Context ctx, String ip,
             String url, String user, String pass, java.util.List<Variant> variants) throws Exception {
         java.util.regex.Matcher pm = java.util.regex.Pattern
                 .compile("^rtsp://(?:[^@/]+@)?[^:/]+:(\\d+)/").matcher(url == null ? "" : url);
         int port = pm.find() ? Integer.parseInt(pm.group(1)) : 554;
         String lastResp = "";
+        String optionsUri = absoluteNoUserinfoUri(url, ip);
         Rtsp rtsp = openRtsp(ip, port);
+        try {
+            optionsHandshake(session, rtsp, optionsUri, user, pass);
+        } catch (Exception e) {
+            log(session, "OPTIONS falhou: " + (e.getMessage() == null ? "" : e.getMessage()));
+            try { rtsp.socket.close(); } catch (Exception ignored) {}
+            rtsp = openRtsp(ip, port);
+            try {
+                optionsHandshake(session, rtsp, optionsUri, user, pass);
+            } catch (Exception ignored) {
+                // Segue para o DESCRIBE mesmo sem OPTIONS.
+            }
+        }
         for (Variant v : variants) {
             try {
                 rtsp.authHeader = ""; // cada forma faz sua propria negociacao de auth
-                log(session, "Tentando DESCRIBE (" + v.label + "): " + sanitizeUrl(v.uri));
+                log(session, "Tentando DESCRIBE (" + v.label + "): DESCRIBE "
+                        + sanitizeUrl(v.uri) + " RTSP/1.0");
                 String resp = describeOnce(rtsp, v.uri, user, pass);
                 if (resp.contains("200")) {
                     ctx.getSharedPreferences("nas", Context.MODE_PRIVATE).edit()
@@ -634,6 +748,11 @@ public class CamRecorder {
                 log(session, "DESCRIBE falhou (" + v.label + "): " + lastResp);
                 try { rtsp.socket.close(); } catch (Exception ignored) {}
                 rtsp = openRtsp(ip, port);
+                try {
+                    optionsHandshake(session, rtsp, optionsUri, user, pass);
+                } catch (Exception ignored) {
+                    // Segue para o DESCRIBE mesmo sem OPTIONS.
+                }
             }
         }
         try { rtsp.socket.close(); } catch (Exception ignored) {}
@@ -734,11 +853,18 @@ public class CamRecorder {
             }
         }
         log(session, "Conectando em " + sanitizeUrl(url) + " ...");
-        // DESCRIBE com tentativas em varias formas: o servidor RTSP
-        // barato da Yoosee (HiSilicon RtspServer) rejeita com 400 a forma
-        // absoluta completa que o BlueIris usa e aceita ("rtsp:/ip/onvif1",
-        // sem "//" e sem porta). Tenta cada forma uma vez, nesta ordem,
-        // e guarda a que funcionou para tentar ela primeiro da proxima vez.
+        // DESCRIBE com tentativas em varias formas. Confirmado em
+        // 11/12/2026: as senhas das cameras tem caracteres especiais, e
+        // embutir a senha crua na URL quebra o parse da URI no servidor
+        // RTSP barato da Yoosee (HiSilicon RtspServer) — por isso todo
+        // DESCRIBE com usuario/senha na URL devolvia 400, enquanto o
+        // ONVIF aceitava a mesma senha (ela vai no corpo SOAP, nunca
+        // numa URL). A primeira forma agora e a absoluta COM porta e
+        // SEM usuario (rtsp://ip:554/onvif1), com a senha so no
+        // cabecalho Authorization (Digest apos 401), e um OPTIONS e
+        // enviado antes do primeiro DESCRIBE, como fazem BlueIris/VLC.
+        // Tenta cada forma uma vez, nesta ordem, e guarda a que
+        // funcionou para tentar ela primeiro da proxima vez.
         int prefKind = ctx.getSharedPreferences("nas", Context.MODE_PRIVATE)
                 .getInt("cam_ch" + session.channel + "_describe_kind", -1);
         java.util.List<Variant> variants = buildDescribeVariants(url, ip, user, pass, prefKind);
