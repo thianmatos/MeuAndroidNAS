@@ -86,7 +86,7 @@ public class MineServer {
         }
     }
 
-    private static void logLine(String line) {
+    public static void logLine(String line) {
         synchronized (LOG) {
             LOG.append(line).append('\n');
             if (LOG.length() > 12000) LOG.delete(0, LOG.length() - 12000);
@@ -134,14 +134,26 @@ public class MineServer {
                         download("https://github.com/axolotl-pm/PocketMine-MP/releases/latest/download/"
                                 + "PocketMine-MP.phar", phar);
                     }
+                    File resetMarker = new File(base, ".world-reset-641");
+                    if (!resetMarker.exists()) {
+                        File oldWorld = new File(base, "worlds/world");
+                        if (oldWorld.exists()) {
+                            File backup = new File(base,
+                                    "worlds/world-antigo-" + System.currentTimeMillis() % 100000);
+                            oldWorld.renameTo(backup);
+                            logLine("Mundo antigo guardado como " + backup.getName()
+                                    + ". Novo mundo sera gerado do zero.");
+                        }
+                        resetMarker.createNewFile();
+                    }
                     writeConfigs(base);
+                    installMobsPlugin(ctx, base);
                     prepareAuthKeys(base, php, phar);
                     enableLocatorBar(base, php);
                     logLine("Ligando o servidor Bedrock na porta 19132...");
                     ProcessBuilder pb = new ProcessBuilder(
                             php.getAbsolutePath(),
                             "-d", "zend.assertions=-1",
-                            "-d", "assert.exception=0",
                             phar.getAbsolutePath(), "--no-wizard");
                     pb.directory(base);
                     pb.redirectErrorStream(true);
@@ -292,6 +304,158 @@ public class MineServer {
             if (kids != null) for (File k : kids) deleteRec(k);
         }
         f.delete();
+    }
+
+    // Plugin proprio de IA de mobs (assets/MeuMineMobs.php):
+    // o PocketMine nao gera mobs sozinho.
+    private static void installMobsPlugin(Context ctx, File base) {
+        try {
+            File plugins = new File(base, "plugins");
+            plugins.mkdirs();
+            InputStream in = ctx.getAssets().open("MeuMineMobs.php");
+            FileOutputStream out = new FileOutputStream(new File(plugins, "MeuMineMobs.php"));
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            out.close();
+            in.close();
+        } catch (Exception e) {
+            logLine("Plugin de mobs falhou: " + e.getMessage());
+        }
+    }
+
+    // Instala mod do MCPEDL: .mcpack vai para resource_packs e entra
+    // na pilha; .mcaddon e aberto e os packs de dentro sao instalados.
+    public static void installMod(final Context ctx, final InputStream input, final String name) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    File base = dir(ctx);
+                    File packs = new File(base, "resource_packs");
+                    packs.mkdirs();
+                    String lower = name.toLowerCase();
+                    if (lower.endsWith(".mcaddon")) {
+                        ZipInputStream zip = new ZipInputStream(input);
+                        ZipEntry entry;
+                        int installed = 0;
+                        while ((entry = zip.getNextEntry()) != null) {
+                            String entryName = new File(entry.getName()).getName();
+                            if (entryName.toLowerCase().endsWith(".mcpack")) {
+                                File dest = new File(packs, entryName);
+                                FileOutputStream fos = new FileOutputStream(dest);
+                                byte[] buf = new byte[16384];
+                                int n;
+                                while ((n = zip.read(buf)) > 0) fos.write(buf, 0, n);
+                                fos.close();
+                                addToPackStack(packs, entryName);
+                                installed++;
+                            }
+                        }
+                        zip.close();
+                        logLine("Mod instalado: " + name + " (" + installed
+                                + " pacote(s) de recursos). Reinicie o servidor.");
+                    } else {
+                        String fileName = name.endsWith(".mcpack") ? name : name + ".mcpack";
+                        File dest = new File(packs, fileName);
+                        FileOutputStream fos = new FileOutputStream(dest);
+                        byte[] buf = new byte[16384];
+                        int n;
+                        while ((n = input.read(buf)) > 0) fos.write(buf, 0, n);
+                        fos.close();
+                        addToPackStack(packs, fileName);
+                        logLine("Mod instalado: " + fileName + ". Reinicie o servidor.");
+                    }
+                } catch (Exception e) {
+                    logLine("Erro ao instalar mod: " + e.getMessage());
+                }
+            }
+        }).start();
+    }
+
+    public static java.util.List<String[]> listMods(Context ctx) {
+        java.util.List<String[]> result = new java.util.ArrayList<String[]>();
+        try {
+            File packs = new File(dir(ctx), "resource_packs");
+            java.util.Set<String> active = new java.util.HashSet<String>();
+            File yml = new File(packs, "resource_packs.yml");
+            if (yml.exists()) {
+                for (String line : readFile(yml).split("\n")) {
+                    String t = line.trim();
+                    if (t.startsWith("- ")) active.add(t.substring(2).trim());
+                }
+            }
+            File[] files = packs.listFiles();
+            if (files != null) {
+                java.util.Arrays.sort(files);
+                for (File f : files) {
+                    if (f.isFile() && f.getName().toLowerCase().endsWith(".mcpack")) {
+                        result.add(new String[]{f.getName(),
+                                active.contains(f.getName()) ? "1" : "0"});
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return result;
+    }
+
+    public static void setModActive(Context ctx, String fileName, boolean active) {
+        try {
+            File packs = new File(dir(ctx), "resource_packs");
+            packs.mkdirs();
+            if (active) {
+                addToPackStack(packs, fileName);
+            } else {
+                File yml = new File(packs, "resource_packs.yml");
+                java.util.LinkedHashSet<String> stack = new java.util.LinkedHashSet<String>();
+                if (yml.exists()) {
+                    for (String line : readFile(yml).split("\n")) {
+                        String t = line.trim();
+                        if (t.startsWith("- ")) stack.add(t.substring(2).trim());
+                    }
+                }
+                stack.remove(fileName);
+                StringBuilder sb = new StringBuilder();
+                sb.append("force_resources: true\nresource_stack:\n");
+                for (String item : stack) sb.append("  - ").append(item).append("\n");
+                FileOutputStream out = new FileOutputStream(yml);
+                out.write(sb.toString().getBytes());
+                out.close();
+            }
+            logLine("Mod " + fileName + (active ? " ativado." : " desativado.")
+                    + " Reinicie o servidor.");
+        } catch (Exception e) {
+            logLine("Erro ao mudar mod: " + e.getMessage());
+        }
+    }
+
+    public static void deleteMod(Context ctx, String fileName) {
+        try {
+            setModActive(ctx, fileName, false);
+            File f = new File(new File(dir(ctx), "resource_packs"), fileName);
+            if (f.exists()) f.delete();
+            logLine("Mod apagado: " + fileName);
+        } catch (Exception e) {
+            logLine("Erro ao apagar mod: " + e.getMessage());
+        }
+    }
+
+    private static void addToPackStack(File packs, String fileName) throws Exception {
+        File yml = new File(packs, "resource_packs.yml");
+        String text = yml.exists() ? readFile(yml) : "";
+        java.util.LinkedHashSet<String> stack = new java.util.LinkedHashSet<String>();
+        for (String line : text.split("\n")) {
+            String t = line.trim();
+            if (t.startsWith("- ")) stack.add(t.substring(2).trim());
+        }
+        stack.add(fileName);
+        StringBuilder sb = new StringBuilder();
+        sb.append("force_resources: true\nresource_stack:\n");
+        for (String item : stack) sb.append("  - ").append(item).append("\n");
+        FileOutputStream out = new FileOutputStream(yml);
+        out.write(sb.toString().getBytes());
+        out.close();
     }
 
     // O PocketMine desliga a barra localizadora no codigo
