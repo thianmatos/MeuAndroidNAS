@@ -77,6 +77,7 @@ public class MainActivity extends Activity {
     private TextView camSiteView;
     private String camListSignature = "";
     private android.widget.CheckBox camMotionCheck;
+    private android.widget.CheckBox camPinCheck;
     private TextView mineStatusView;
     private TextView mineAddressView;
     private TextView mineLogView;
@@ -870,6 +871,14 @@ public class MainActivity extends Activity {
             camIpField = camField(editCard, "IP da camera (ex.: 192.168.10.50)", "", false);
             camUserField = camField(editCard, "Usuario", "admin", false);
             camPassField = camField(editCard, "Senha da conexao NVR", "", true);
+            camPinCheck = new android.widget.CheckBox(this);
+            camPinCheck.setText("Fixar senha");
+            camPinCheck.setTextColor(DARK);
+            editCard.addView(camPinCheck);
+            editCard.addView(text("Com a senha fixada, o canal segue a camera mesmo que o IP mude: "
+                    + "na reconexao ele procura na rede a camera que aceita esta senha. "
+                    + "Se varias cameras tiverem a mesma senha, vale tambem a identidade da camera.",
+                    14, MUTED, false));
             camStreamField = camField(editCard, "Stream (onvif1 = qualidade alta, onvif2 = leve)", "onvif1", false);
             editCard.addView(text("Na camera Yoosee: app Yoosee, configuracoes da camera, "
                     + "ative a conexao NVR/ONVIF e defina a senha.", 14, MUTED, false));
@@ -1108,6 +1117,7 @@ public class MainActivity extends Activity {
                 .putString("cam_ch" + ch + "_pass", camPassField.getText().toString())
                 .putString("cam_ch" + ch + "_stream", camStreamField.getText().toString().trim())
                 .putBoolean("cam_ch" + ch + "_motion", camMotionCheck != null && camMotionCheck.isChecked())
+                .putBoolean("cam_ch" + ch + "_pin_password", camPinCheck != null && camPinCheck.isChecked())
                 .apply();
     }
 
@@ -1130,6 +1140,8 @@ public class MainActivity extends Activity {
         camStreamField.setText(stream == null ? "onvif1" : stream);
         if (camMotionCheck != null)
             camMotionCheck.setChecked(prefs.getBoolean("cam_ch" + ch + "_motion", false));
+        if (camPinCheck != null)
+            camPinCheck.setChecked(prefs.getBoolean("cam_ch" + ch + "_pin_password", false));
     }
 
     private void playLive(int ch) {
