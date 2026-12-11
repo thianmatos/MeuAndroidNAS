@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.christian.servidortablet"
-    android:versionCode="102"
-    android:versionName="6.81">
+    android:versionCode="104"
+    android:versionName="6.83">
 
     <uses-sdk
         android:minSdkVersion="23"
